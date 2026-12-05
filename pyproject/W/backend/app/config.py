@@ -21,6 +21,8 @@ class Settings(BaseSettings):
     admin_api_key: str = "briefready-dev-admin"
     ai_provider: str = "mock"
     adaption_api_key: str | None = None
+    adaption_model: str | None = None
+    adaption_timeout_seconds: float = Field(default=30.0, ge=1, le=180)
     cors_origins: str = ""
     max_request_characters: int = Field(default=20_000, ge=100, le=100_000)
 

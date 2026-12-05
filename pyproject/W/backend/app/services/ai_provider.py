@@ -1,15 +1,10 @@
-"""AI provider abstraction with an offline-safe default.
-
-The public ``adaption`` SDK is installed as the primary integration dependency.
-Its currently documented API is for dataset operations and does not provide
-text-completion/inference endpoints, so this adapter refuses unsupported calls
-instead of pretending a dataset operation is a brief-generation API.
-"""
+"""AI provider abstraction with an explicitly selected deterministic fallback."""
 
 from abc import ABC, abstractmethod
-from typing import Any
+import json
 
 from app.config import Settings, get_settings
+from app.services.ai_analysis import AIAnalysisDraft, ANALYSIS_INSTRUCTIONS
 
 
 class AIProviderError(RuntimeError):
@@ -20,6 +15,18 @@ class AIProviderUpstreamError(AIProviderError):
     """Raised when a live provider returns a malformed or failed response."""
 
 
+class AIProviderRateLimitError(AIProviderError):
+    """Raised when the provider rejects a request due to rate limiting."""
+
+    def __init__(self, message: str, retry_after: str | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+class AIProviderTimeoutError(AIProviderError):
+    """Raised when the provider does not complete within its request timeout."""
+
+
 class AIProvider(ABC):
     """Interface for providers that can produce structured analysis payloads."""
 
@@ -27,8 +34,8 @@ class AIProvider(ABC):
     configured: bool
 
     @abstractmethod
-    async def analyze(self, original_text: str, preset: str) -> dict[str, Any] | None:
-        """Return an optional provider-produced analysis payload."""
+    async def analyze(self, original_text: str, preset: str) -> AIAnalysisDraft | None:
+        """Return a validated provider draft, or None for deterministic mode."""
 
 
 class MockAIProvider(AIProvider):
@@ -43,43 +50,85 @@ class MockAIProvider(AIProvider):
 
 
 class AdaptionAIProvider(AIProvider):
-    """Adaption SDK adapter with explicit capability checks."""
+    """Generate and validate structured analysis using Adaption's Responses API."""
 
     name = "adaption"
 
-    def __init__(self, api_key: str | None) -> None:
-        self.configured = bool(api_key)
-        self._client: Any | None = None
-        if api_key:
-            try:
-                from adaption import Adaption
-            except ImportError as exc:
-                raise AIProviderError(
-                    "The adaption package is required for the configured provider."
-                ) from exc
-            self._client = Adaption(api_key=api_key)
+    def __init__(
+        self,
+        api_key: str | None,
+        model: str | None,
+        timeout_seconds: float,
+    ) -> None:
+        self._api_key = api_key
+        self._model = model.strip() if model else None
+        self._timeout_seconds = timeout_seconds
+        self.configured = bool(self._api_key and self._model)
 
-    async def analyze(self, original_text: str, preset: str) -> dict[str, Any] | None:
-        """Call a supported generation capability, or fail explicitly if absent."""
-        if self._client is None:
+    async def analyze(self, original_text: str, preset: str) -> AIAnalysisDraft:
+        """Generate one structured analysis and reject invalid provider output."""
+        if not self._api_key:
             raise AIProviderError("ADAPTION_API_KEY is required for the adaption provider.")
-
-        # Accommodate inference-capable extensions without assuming undocumented
-        # methods on the published SDK's dataset-focused client.
-        generate = getattr(self._client, "generate", None)
-        if generate is None:
+        if not self._model:
             raise AIProviderError(
-                "The installed adaption SDK has no documented text-generation "
-                "endpoint. Select AI_PROVIDER=mock or provide a compatible adapter."
+                "ADAPTION_MODEL must be set to a model available to this Adaption account."
             )
-        result = generate(original_text=original_text, preset=preset)
-        if hasattr(result, "__await__"):
-            result = await result
-        if not isinstance(result, dict):
+
+        try:
+            import adaption
+            from adaption import AsyncAdaption
+        except ImportError as exc:
+            raise AIProviderError(
+                "The adaption package is required for the configured provider."
+            ) from exc
+
+        try:
+            async with AsyncAdaption(
+                api_key=self._api_key,
+                timeout=self._timeout_seconds,
+            ) as client:
+                response = await client.responses.create(
+                    model=self._model,
+                    instructions=ANALYSIS_INSTRUCTIONS,
+                    input=json.dumps(
+                        {"original_text": original_text, "preset": preset},
+                        ensure_ascii=False,
+                    ),
+                    max_output_tokens=4_000,
+                    temperature=0,
+                    store=False,
+                )
+        except adaption.RateLimitError as exc:
+            response = getattr(exc, "response", None)
+            headers = getattr(response, "headers", {})
+            retry_after = headers.get("retry-after") if headers else None
+            raise AIProviderRateLimitError(
+                "The Adaption provider rate limit was reached.",
+                retry_after=retry_after,
+            ) from exc
+        except adaption.APITimeoutError as exc:
+            raise AIProviderTimeoutError(
+                "The Adaption provider request timed out."
+            ) from exc
+        except adaption.APIConnectionError as exc:
+            raise AIProviderError(
+                "The Adaption provider could not be reached."
+            ) from exc
+        except adaption.APIStatusError as exc:
+            raise AIProviderError(
+                f"The Adaption provider returned HTTP {exc.status_code}."
+            ) from exc
+
+        if response.status != "completed" or not response.output_text:
             raise AIProviderUpstreamError(
-                "The adaption generation adapter returned an invalid payload."
+                "The Adaption provider returned an incomplete or empty response."
             )
-        return result
+        try:
+            return AIAnalysisDraft.model_validate_json(response.output_text)
+        except (ValueError, TypeError) as exc:
+            raise AIProviderUpstreamError(
+                "The Adaption provider returned invalid structured analysis."
+            ) from exc
 
 
 def get_ai_provider(settings: Settings | None = None) -> AIProvider:
@@ -89,5 +138,9 @@ def get_ai_provider(settings: Settings | None = None) -> AIProvider:
     if provider_name in {"mock", "fallback", "deterministic"}:
         return MockAIProvider()
     if provider_name == "adaption":
-        return AdaptionAIProvider(settings.adaption_api_key)
+        return AdaptionAIProvider(
+            settings.adaption_api_key,
+            settings.adaption_model,
+            settings.adaption_timeout_seconds,
+        )
     raise AIProviderError(f"Unsupported AI_PROVIDER value: {settings.ai_provider!r}.")

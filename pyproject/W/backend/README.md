@@ -13,17 +13,59 @@ pip install -r requirements.txt
 pytest
 ```
 
-Tests use the in-process FastAPI test client; they do not start a development server or make network requests. There is no `.env` dependency. Settings are read from process environment variables and have safe defaults.
+Unit tests use the in-process FastAPI test client and do not start a development server or make network requests. The optional live Adaption integration test makes a provider request only when both `ADAPTION_API_KEY` and `ADAPTION_MODEL` are present; otherwise pytest skips it. There is no `.env` dependency. Settings are read from process environment variables and have safe defaults.
+
+## Local development with the frontend
+
+The frontend runs at `http://localhost:5173`; configure the frontend's ignored
+`.env.local` with `VITE_API_BASE_URL=http://127.0.0.1:8000`. The backend reads
+settings from process environment variables only (`env_file=None`); it does not
+load `.env` files.
+
+On Windows, from this backend directory, create and populate a virtual
+environment outside the Git worktree to keep generated files out of source
+control:
+
+```powershell
+$venv = "$env:LOCALAPPDATA\BriefReady\backend-venv"
+uv venv $venv --python 3.11
+uv pip install --python "$venv\Scripts\python.exe" -r requirements.txt
+```
+
+In the backend terminal, allow the local Vite origin and explicitly select live
+Adaption analysis:
+
+```powershell
+$env:CORS_ORIGINS = "http://localhost:5173"
+$env:AI_PROVIDER = "adaption"
+& "$env:LOCALAPPDATA\BriefReady\backend-venv\Scripts\python.exe" -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+Before starting, configure `ADAPTION_API_KEY` and `ADAPTION_MODEL` in the
+backend process environment using your local secret-management method. Do not
+put these values in frontend variables or commit them. If either is missing,
+the live analysis endpoint returns a provider configuration error; it does not
+fall back to mock analysis. `ADAPTION_TIMEOUT_SECONDS` is optional.
+
+`DATABASE_URL` is optional for analysis. Without it, the existing service
+reports `database: "memory"` and feedback is not persistent. To use PostgreSQL,
+set `DATABASE_URL` in the backend process environment; the value is never
+needed by the frontend.
+
+The full backend variable list and defaults are in the Configuration table
+below. In particular, `CORS_ORIGINS` must include the exact frontend origin.
+The development server binds only to loopback; it is not exposed to the LAN.
 
 ## API
 
 - `GET /health` reports service version, provider configuration, and database availability.
 - `POST /api/analyze` analyzes `{"original_text": "...", "preset": "website"}`. Presets: `website`, `mobile_app`, `ui_ux_design`, and `general`.
-- `POST /api/analyze/stream` accepts the same payload and emits Server-Sent Events: `status`, `result`, `done` (or `error`).
+- `POST /api/analyze/stream` accepts the same payload and emits Server-Sent Events: `status`, `result`, `done` (or `error`). The `status` payload identifies `analysis_source`; this endpoint sends a complete result, not token-by-token model output.
 - `POST /api/feedback` accepts a name, valid email, feedback type, message, and optional context.
 - `GET /api/admin/feedback` and `PATCH /api/admin/feedback/{feedback_id}` require `X-Admin-Key`.
 
 The analysis keeps confirmed details grounded in explicit source fragments. Each confirmed/unclear quote is normalized and substring-verified against the original text; verified matches include half-open character offsets. Unverified items are excluded from confirmed brief/checklist content. Missing decisions are preset-aware and displayed as **To be confirmed**. Briefs and questions include email and WhatsApp/chat variants.
+`POST /api/analyze` returns `X-Analysis-Source: adaption` for live model output or `X-Analysis-Source: deterministic_fallback` when the explicitly selected offline provider is used. This header is exposed through CORS.
 
 ## Configuration
 
@@ -33,8 +75,10 @@ All settings are optional process environment variables:
 | --- | --- | --- |
 | `DATABASE_URL` | unset | PostgreSQL connection string. Supports `postgres://`, `postgresql://`, and `postgresql+psycopg://`. |
 | `ADMIN_API_KEY` | `briefready-dev-admin` | Admin header secret; set a strong private value in production. |
-| `AI_PROVIDER` | `mock` | `mock` / `fallback` uses deterministic offline analysis; `adaption` selects the Adaption adapter. |
-| `ADAPTION_API_KEY` | unset | Credential passed to the Adaption SDK. |
+| `AI_PROVIDER` | `mock` | `mock` (the default), `fallback`, or `deterministic` selects offline analysis; `adaption` selects live Adaption analysis. The result labels the source, and provider errors do not fall back silently. |
+| `ADAPTION_API_KEY` | unset | Credential passed to the Adaption SDK; this is the SDK's documented key name. |
+| `ADAPTION_MODEL` | unset | Required for `AI_PROVIDER=adaption`; set to a model available to the account (the SDK documents model listing). No model is assumed by the backend. |
+| `ADAPTION_TIMEOUT_SECONDS` | `30` | Per-request timeout passed to the SDK; allowed range is 1–180 seconds. |
 | `CORS_ORIGINS` | unset | Comma-separated explicit frontend origins. `https://<project>.pages.dev` origins are also allowed. |
 | `MAX_REQUEST_CHARACTERS` | `20000` | Maximum analysis input length. |
 
@@ -48,14 +92,15 @@ Create a Python web service rooted at `backend`, install with `pip install -r re
 uvicorn app.main:app --host 0.0.0.0 --port $PORT
 ```
 
-Set `DATABASE_URL` to the Render PostgreSQL internal URL and configure `ADMIN_API_KEY`, `CORS_ORIGINS`, and provider settings in the Render dashboard. Host the frontend on Cloudflare Pages and set its exact origin in `CORS_ORIGINS` if it is not a `pages.dev` hostname.
+Set `DATABASE_URL` to the Render PostgreSQL internal URL and configure `ADMIN_API_KEY`, `CORS_ORIGINS`, and provider settings in the Render dashboard. To enable live analysis, set `AI_PROVIDER=adaption`, `ADAPTION_API_KEY`, and `ADAPTION_MODEL` to values configured in the Adaption account. Host the frontend on Cloudflare Pages and set its exact origin in `CORS_ORIGINS` if it is not a `pages.dev` hostname.
 
 ## Round 2 architecture notes
 
 - Pydantic v2 request/response models reject unknown fields and validate email, enums, lengths, and identifiers.
 - Quote verification is deterministic and includes source-index hints for highlighting.
-- The brief builder is deterministic, preset-aware, and applies the Zero-Assumption Rule rather than filling gaps with invented details.
-- `adaption` is installed and isolated behind `app/services/ai_provider.py`. The published Adaption Python SDK currently documents dataset-management/invention APIs, not a text-inference API. Accordingly, the adapter checks for a generation-capable client and raises an explicit `503` if one is unavailable; it never misuses dataset operations as text completion. The default mock/fallback provider requires no API key and runs the full workflow offline.
+- The deterministic provider is an explicit offline fallback. Live analysis uses the documented Adaption `AsyncAdaption.responses.create(...)` API and validates its JSON output with strict internal Pydantic models.
+- AI-proposed details and quotes are independently verified against the source before they appear as confirmed brief/checklist items. Unverified items remain flagged and are excluded from confirmed output. AI suggestions are not part of this endpoint or promoted to confirmed requirements.
+- Provider rate limits map to HTTP 429, timeouts to 504, malformed output to 502, and unavailable credentials/provider access to 503. SSE emits corresponding `error` events after its `status` event.
 - Feedback storage is PostgreSQL-backed when configured and safely falls back to in-memory storage otherwise.
 
 # Backend edit1 shubh

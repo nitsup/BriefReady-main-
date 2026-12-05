@@ -5,7 +5,7 @@ import logging
 from collections.abc import AsyncIterator
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
@@ -21,8 +21,14 @@ from app.schemas import (
     FeedbackStatusUpdate,
     HealthResponse,
 )
-from app.services.ai_provider import AIProviderError, AIProviderUpstreamError, get_ai_provider
-from app.services.brief_builder import build_analysis
+from app.services.ai_provider import (
+    AIProviderError,
+    AIProviderRateLimitError,
+    AIProviderTimeoutError,
+    AIProviderUpstreamError,
+    get_ai_provider,
+)
+from app.services.brief_builder import build_analysis, build_analysis_from_ai
 from app.storage import (
     MemoryFeedbackRepository,
     StorageUnavailable,
@@ -40,6 +46,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Admin-Key"],
+    expose_headers=["X-Analysis-Source"],
 )
 
 feedback_repository = create_feedback_repository(settings)
@@ -80,15 +87,30 @@ async def request_validation_exception_handler(
     )
 
 
-async def _analyze(request: AnalyzeRequest) -> AnalyzeResponse:
-    """Run configured provider checks and build the deterministic verified result."""
+async def _analyze(request: AnalyzeRequest) -> tuple[AnalyzeResponse, str]:
+    """Run the selected analysis path and return its explicit source label."""
     provider = get_ai_provider(settings)
+    draft = await provider.analyze(request.original_text, request.preset)
     if provider.name == "adaption":
-        # The local analyzer remains authoritative for quote validation and the
-        # Zero-Assumption Rule; live-provider capability failures are explicit.
-        await provider.analyze(request.original_text, request.preset)
-    result = build_analysis(request.original_text, request.preset)
-    return result
+        if draft is None:
+            raise AIProviderUpstreamError(
+                "The Adaption provider did not return an analysis draft."
+            )
+        return (
+            build_analysis_from_ai(request.original_text, request.preset, draft),
+            "adaption",
+        )
+    return build_analysis(request.original_text, request.preset), "deterministic_fallback"
+
+
+def _configured_analysis_source() -> str:
+    """Label the selected source before an SSE analysis starts."""
+    provider_name = settings.ai_provider.strip().lower()
+    if provider_name in {"mock", "fallback", "deterministic"}:
+        return "deterministic_fallback"
+    if provider_name == "adaption":
+        return "adaption"
+    return "unknown"
 
 
 @app.get("/health", response_model=HealthResponse)
@@ -116,7 +138,7 @@ async def health() -> HealthResponse:
 
 
 @app.post("/api/analyze", response_model=AnalyzeResponse)
-async def analyze(payload: AnalyzeRequest) -> AnalyzeResponse:
+async def analyze(payload: AnalyzeRequest, response: Response) -> AnalyzeResponse:
     """Analyze client text and return only quote-verified confirmed details."""
     if len(payload.original_text) > settings.max_request_characters:
         raise HTTPException(
@@ -124,7 +146,27 @@ async def analyze(payload: AnalyzeRequest) -> AnalyzeResponse:
             detail=f"original_text must not exceed {settings.max_request_characters} characters.",
         )
     try:
-        return await _analyze(payload)
+        result, source = await _analyze(payload)
+        response.headers["X-Analysis-Source"] = source
+        return result
+    except AIProviderRateLimitError as exc:
+        logger.warning("AI provider rate limit reached.")
+        headers = (
+            {"Retry-After": exc.retry_after}
+            if exc.retry_after and exc.retry_after.isdigit()
+            else None
+        )
+        raise HTTPException(
+            status_code=429,
+            detail="The AI provider rate limit was reached.",
+            headers=headers,
+        ) from exc
+    except AIProviderTimeoutError as exc:
+        logger.warning("AI provider request timed out.")
+        raise HTTPException(
+            status_code=504,
+            detail="The AI provider request timed out.",
+        ) from exc
     except AIProviderUpstreamError as exc:
         logger.error("AI provider returned an invalid response: %s", exc)
         raise HTTPException(status_code=502, detail=str(exc)) from exc
@@ -143,11 +185,29 @@ async def analyze_stream(payload: AnalyzeRequest) -> StreamingResponse:
         )
 
     async def events() -> AsyncIterator[str]:
-        yield "event: status\ndata: {\"status\":\"started\"}\n\n"
+        source = _configured_analysis_source()
+        yield (
+            "event: status\ndata: "
+            f"{json.dumps({'status': 'started', 'analysis_source': source})}\n\n"
+        )
         try:
-            result = await _analyze(payload)
+            result, source = await _analyze(payload)
             yield f"event: result\ndata: {result.model_dump_json()}\n\n"
             yield "event: done\ndata: {\"status\":\"complete\"}\n\n"
+        except AIProviderRateLimitError as exc:
+            logger.warning("AI provider rate limit reached during streaming analysis.")
+            error = ErrorResponse(
+                error="provider_rate_limited",
+                detail="The AI provider rate limit was reached.",
+            )
+            yield f"event: error\ndata: {error.model_dump_json()}\n\n"
+        except AIProviderTimeoutError:
+            logger.warning("AI provider request timed out during streaming analysis.")
+            error = ErrorResponse(
+                error="provider_timeout",
+                detail="The AI provider request timed out.",
+            )
+            yield f"event: error\ndata: {error.model_dump_json()}\n\n"
         except AIProviderUpstreamError as exc:
             logger.error("AI provider returned an invalid streaming response: %s", exc)
             error = ErrorResponse(error="provider_bad_gateway", detail=str(exc))

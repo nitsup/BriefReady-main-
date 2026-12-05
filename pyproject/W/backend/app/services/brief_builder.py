@@ -12,6 +12,7 @@ from app.schemas import (
     Preset,
     UnclearPhrase,
 )
+from app.services.ai_analysis import AIAnalysisDraft
 from app.services.quote_verifier import verify_quote
 
 
@@ -217,12 +218,14 @@ def _question_for(missing_item: str, preset: Preset) -> str:
     )
 
 
-def build_analysis(original_text: str, preset: Preset) -> AnalyzeResponse:
-    """Build analysis, brief, checklist, and questions from confirmed source facts only."""
-    confirmed = _analyze_confirmed(original_text)
-    unclear = _analyze_unclear(original_text)
-    missing = _find_missing_decisions(original_text, preset)
-
+def _assemble_analysis(
+    original_text: str,
+    preset: Preset,
+    confirmed: list[ConfirmedRequirement],
+    unclear: list[UnclearPhrase],
+    missing: list[str],
+) -> AnalyzeResponse:
+    """Build user-facing output using only independently verified requirements."""
     confirmed_lines = [
         f"- {item.detail} (source: “{item.quote}”)"
         for item in confirmed
@@ -282,4 +285,63 @@ def build_analysis(original_text: str, preset: Preset) -> AnalyzeResponse:
         draft_brief=DraftBrief(text=text, email_text=email_text, whatsapp_text=whatsapp_text),
         deliverables_checklist=checklist,
         client_questions=questions,
+    )
+
+
+def build_analysis(original_text: str, preset: Preset) -> AnalyzeResponse:
+    """Build the deterministic fallback from source-grounded facts only."""
+    return _assemble_analysis(
+        original_text,
+        preset,
+        _analyze_confirmed(original_text),
+        _analyze_unclear(original_text),
+        _find_missing_decisions(original_text, preset),
+    )
+
+
+def build_analysis_from_ai(
+    original_text: str,
+    preset: Preset,
+    draft: AIAnalysisDraft,
+) -> AnalyzeResponse:
+    """Build an analysis from AI proposals after verifying all source provenance."""
+    confirmed: list[ConfirmedRequirement] = []
+    for item in draft.confirmed:
+        detail_match = verify_quote(original_text, item.detail)
+        quote_match = verify_quote(original_text, item.quote)
+        detail_supported = verify_quote(item.quote, item.detail).verified
+        verified = detail_match.verified and quote_match.verified and detail_supported
+        confirmed.append(
+            ConfirmedRequirement(
+                detail=item.detail,
+                quote=item.quote,
+                quote_verified=verified,
+                start_index=quote_match.start_index if verified else None,
+                end_index=quote_match.end_index if verified else None,
+            )
+        )
+
+    unclear: list[UnclearPhrase] = []
+    for item in draft.unclear:
+        phrase_match = verify_quote(original_text, item.phrase)
+        quote_match = verify_quote(original_text, item.quote)
+        phrase_supported = verify_quote(item.quote, item.phrase).verified
+        verified = phrase_match.verified and quote_match.verified and phrase_supported
+        unclear.append(
+            UnclearPhrase(
+                phrase=item.phrase,
+                quote=item.quote,
+                reason=item.reason,
+                quote_verified=verified,
+                start_index=quote_match.start_index if verified else None,
+                end_index=quote_match.end_index if verified else None,
+            )
+        )
+
+    return _assemble_analysis(
+        original_text,
+        preset,
+        confirmed,
+        unclear,
+        list(dict.fromkeys(draft.missing)),
     )
