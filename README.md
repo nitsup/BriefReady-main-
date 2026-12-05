@@ -140,88 +140,128 @@ feedback/admin endpoints, health reporting, optional PostgreSQL storage, CORS co
 Adaption note: adaption is included and isolated behind the provider abstraction. The published SDK documents dataset APIs, not text inference; the adapter reports that limitation explicitly rather than treating dataset operations as brief generation. The deterministic mock provider is the default and is covered by the tests.
 
 
---------- here is the prompt ---------
+We are now developing the actual Brief Ready application, not just a backend prototype.
 
+Repository: `D:\PY Projects\W\briefready`
+Your branch: `backend-dev`
+Frontend branch: `frontend-dev`
+Main branch: `main`
 
+You own all backend implementation. Work only on `backend-dev`.
 
+### Current situation
 
+The existing backend has:
+- FastAPI
+- Pydantic schemas
+- PostgreSQL support
+- `/health`
+- `/api/analyze`
+- `/api/analyze/stream`
+- Feedback and admin endpoints
+- An AI provider abstraction
 
-We've completed the initial frontend foundation on `frontend-dev`. Now we need to move towards the first Brief Ready MVP.
+However:
+- There is no user authentication.
+- There are no persistent projects.
+- There are no project CRUD endpoints.
+- The current analysis result is produced by a deterministic builder rather than the configured AI provider.
+- There is no proper project requirements/suggestions/confirmation persistence.
 
-Please push your completed backend implementation to `origin/backend-dev`.
+### Objective
 
-Before pushing:
-- Verify your repository root and current branch.
-- Inspect all modified and untracked files.
-- Ensure no secrets, `.env` files or credentials are committed.
-- Run your backend tests.
-- Review the complete Git diff.
-- Commit and push only to `backend-dev`.
-- Do not merge into main or modify frontend work.
+Turn the backend into the real foundation of Brief Ready.
 
-Alongside the implementation, prepare a backend handoff document containing:
+### Phase 1: Architecture and API contract
 
-1. Complete API endpoint list, HTTP methods and purposes.
-2. Request and response JSON schemas with examples.
-3. SSE event names and payload formats.
-4. Database schema, relationships and migrations.
-5. Environment variables required to run the backend (names and descriptions, never actual secrets).
-6. Local setup and execution instructions.
-7. Test commands and actual results.
-8. AI provider/library currently used and its configuration.
-9. Implemented features versus incomplete features.
-10. Known limitations and outstanding issues.
+Inspect the existing implementation before editing.
 
-Brief Ready is moving from foundation setup into MVP product development.
+Prepare an API contract covering:
 
-Your next responsibility is frontend product architecture and UI planning.
+1. Registration and login.
+2. Current authenticated user.
+3. Project creation, listing, retrieval, updating and deletion.
+4. Project analysis.
+5. Requirements and their confirmation states.
+6. Missing information and clarification questions.
+7. AI suggestions and accept/reject actions.
+8. Project updates and change history.
 
-The target product workflow is:
+Define exact HTTP methods, paths, request schemas, response schemas, errors and authentication requirements.
 
-1. Create a project.
-2. Describe the project naturally.
-3. View AI-extracted requirements.
-4. See confirmed, missing, assumed, suggested and conflicting information.
-5. Interact with AI questions.
-6. Accept or reject suggestions.
-7. Maintain an organised project workspace.
+Publish the contract in a backend API documentation file.
 
-For now, work on the frontend independently.
+### Phase 2: Database and authentication
 
-First inspect the existing implementation and produce:
+Implement a secure, persistent foundation.
 
-1. Proposed page and navigation structure.
-2. Component hierarchy.
-3. Proposed frontend folder structure.
-4. State management requirements.
-5. UI design direction.
-6. Responsive layout strategy.
-7. Empty states and loading states.
-8. Accessibility considerations.
-9. Exact files you intend to create or modify.
+Required:
+- User accounts.
+- Secure password hashing.
+- Secure authentication tokens.
+- User-owned projects.
+- Project requirements and source provenance.
+- Missing information.
+- Suggestions and their approval status.
+- Conversation or analysis history.
+- Database relationships and migrations.
 
-Design the following screens:
+Every project must belong to its owner. Users must never access another user's projects.
 
-- Dashboard / project overview.
-- Create project.
-- Main project workspace.
-- AI conversation panel.
-- Requirements and project aspects panel.
-- Suggestions and missing information panel.
+Do not use the existing admin key as user authentication.
 
-Important constraints:
+Do not store plaintext passwords or expose secrets.
 
-- Do not invent backend endpoints or response structures.
-- Do not implement fake API behavior.
-- Do not add unnecessary dependencies.
-- Do not implement authentication before we agree on its integration.
-- Do not modify backend files.
-- Preserve the current frontend foundation.
-- Keep all work on `frontend-dev`.
+### Phase 3: Real AI integration
 
-The backend developer is preparing the actual API contract. We will integrate only after reviewing it.
+Inspect the currently installed Adaption package and its actual capabilities.
 
-For now, deliver the frontend architecture and UI implementation plan. Do not edit files until the plan is reviewed and approved.
+The configured provider must genuinely contribute to generating the analysis response.
+
+Requirements:
+- Keep the provider behind an abstraction.
+- Validate AI output with Pydantic.
+- Handle malformed output and provider errors.
+- Preserve source quotes and provenance.
+- Never turn an AI suggestion into a confirmed requirement automatically.
+- Keep a deterministic fallback only if explicitly identified as fallback behavior, never misrepresent it as AI-generated.
+
+The existing environment variable documented for the provider is `ADAPTION_API_KEY`. Check whether this is correct for the installed package before changing it.
+
+### Phase 4: SSE
+
+Keep streaming compatible with the existing frontend plan.
+
+Document event names and payloads. Clearly distinguish status events from completed analysis results. Do not claim token streaming if the implementation only sends whole results.
+
+### Phase 5: Tests and documentation
+
+Add tests for:
+- Registration and login.
+- Invalid credentials.
+- Access control and project ownership.
+- Project CRUD.
+- Analysis and AI provider errors.
+- Requirement confirmation.
+- Suggestion approval/rejection.
+- Database persistence.
+- SSE behavior.
+
+Update setup instructions and `.env.example`.
+
+### Strict rules
+
+- Work only on `backend-dev`.
+- Never edit frontend files.
+- Never merge into main.
+- Do not force-push or rewrite history.
+- Never commit `.env`, API keys, database credentials or secrets.
+- Do not invent functionality that has not been implemented.
+- Do not introduce unnecessary frameworks.
+- Keep migrations versioned.
+- Run all backend tests before committing.
+
+First publish the API contract and implementation plan. Then implement the backend in small, reviewable stages
 
 Our target is a working MVP covering project creation, AI analysis, structured requirements, missing information, questions, suggestions and user confirmation.
 
