@@ -134,6 +134,41 @@ backend/
 │   └── test_quote_verifier.py
 ├── requirements.txt
 └── README.md
-Includes the analysis and SSE endpoints, quote verification with character spans, preset-aware missing decisions, channel-formatted briefs/questions, feedback/admin endpoints, health reporting, optional PostgreSQL storage, CORS configuration, and safe defaults without a .env file. Setup and Render deployment notes are in README.md.
+Includes the analysis and SSE endpoints, quote verification with character spans, preset-aware missing decisions, channel-formatted briefs/questions, 
+feedback/admin endpoints, health reporting, optional PostgreSQL storage, CORS configuration, and safe defaults without a .env file. Setup and Render deployment notes are in README.md.
 
 Adaption note: adaption is included and isolated behind the provider abstraction. The published SDK documents dataset APIs, not text inference; the adapter reports that limitation explicitly rather than treating dataset operations as brief generation. The deterministic mock provider is the default and is covered by the tests.
+
+
+--------- here is the prompt -----
+We've completed the initial frontend foundation on `frontend-dev`. Now we need to move towards the first Brief Ready MVP.
+
+Please push your completed backend implementation to `origin/backend-dev`.
+
+Before pushing:
+- Verify your repository root and current branch.
+- Inspect all modified and untracked files.
+- Ensure no secrets, `.env` files or credentials are committed.
+- Run your backend tests.
+- Review the complete Git diff.
+- Commit and push only to `backend-dev`.
+- Do not merge into main or modify frontend work.
+
+Alongside the implementation, prepare a backend handoff document containing:
+
+1. Complete API endpoint list, HTTP methods and purposes.
+2. Request and response JSON schemas with examples.
+3. SSE event names and payload formats.
+4. Database schema, relationships and migrations.
+5. Environment variables required to run the backend (names and descriptions, never actual secrets).
+6. Local setup and execution instructions.
+7. Test commands and actual results.
+8. AI provider/library currently used and its configuration.
+9. Implemented features versus incomplete features.
+10. Known limitations and outstanding issues.
+
+Our target is a working MVP covering project creation, AI analysis, structured requirements, missing information, questions, suggestions and user confirmation.
+
+Please don't add unrelated features or make architectural changes without discussing them first.
+
+Once pushed, share the commit hash and handoff document with us.
