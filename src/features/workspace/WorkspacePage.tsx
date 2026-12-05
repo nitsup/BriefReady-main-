@@ -37,7 +37,7 @@ interface WorkspacePageProps {
   analysis?: AnalyzeResponse;
 }
 
-function AnalysisWorkspace({ analysis }: WorkspacePageProps) {
+export function AnalysisWorkspace({ analysis }: WorkspacePageProps) {
   if (!analysis) {
     return <WorkspaceEmptyState />;
   }
