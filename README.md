@@ -19,6 +19,15 @@ npm install
 npm run dev
 ```
 
+For local backend integration, create `.env.local` (it is ignored by Git) with:
+
+```text
+VITE_API_BASE_URL=http://127.0.0.1:8000
+```
+
+The existing `.env` is not needed for this setting and should be left untouched.
+Start the backend separately; Vite serves the frontend at `http://localhost:5173`.
+
 Create a production build:
 
 ```bash
@@ -47,6 +56,21 @@ analysis result rather than incremental generated text.
 
 Never put secrets, admin credentials, or privileged keys in `VITE_*` variables:
 frontend environment values are public in the built client.
+
+## Local backend integration
+
+The backend is maintained in the separate `backend-dev` worktree at
+`D:\PY Projects\W\briefready-backend\pyproject\W\backend`. Its settings read
+process environment variables and do not load `.env` files. Set
+`CORS_ORIGINS=http://localhost:5173` in the backend terminal before starting it.
+See the backend README for its Windows setup, provider configuration, and
+PowerShell start command.
+
+The backend defaults to deterministic mock analysis and in-memory feedback when
+not configured. For live AI analysis, explicitly configure the Adaption provider
+and its backend-only credentials; provider errors must be resolved rather than
+silently switching to deterministic output. A database URL is only needed for
+persistent feedback storage.
 
 ## Current product scope
 

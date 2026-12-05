@@ -11,3 +11,15 @@ dist/
 
 .vscode/*
 !.vscode/extensions.json
+
+# This worktree is frontend-only.
+/backend/
+/pyproject/W/backend/
+**/*.py
+**/*.pyi
+**/requirements*.txt
+**/pyproject.toml
+**/__pycache__/
+**/.venv/
+**/venv/
+**/*.py[cod]
