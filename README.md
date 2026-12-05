@@ -167,6 +167,57 @@ Alongside the implementation, prepare a backend handoff document containing:
 9. Implemented features versus incomplete features.
 10. Known limitations and outstanding issues.
 
+Brief Ready is moving from foundation setup into MVP product development.
+
+Your next responsibility is frontend product architecture and UI planning.
+
+The target product workflow is:
+
+1. Create a project.
+2. Describe the project naturally.
+3. View AI-extracted requirements.
+4. See confirmed, missing, assumed, suggested and conflicting information.
+5. Interact with AI questions.
+6. Accept or reject suggestions.
+7. Maintain an organised project workspace.
+
+For now, work on the frontend independently.
+
+First inspect the existing implementation and produce:
+
+1. Proposed page and navigation structure.
+2. Component hierarchy.
+3. Proposed frontend folder structure.
+4. State management requirements.
+5. UI design direction.
+6. Responsive layout strategy.
+7. Empty states and loading states.
+8. Accessibility considerations.
+9. Exact files you intend to create or modify.
+
+Design the following screens:
+
+- Dashboard / project overview.
+- Create project.
+- Main project workspace.
+- AI conversation panel.
+- Requirements and project aspects panel.
+- Suggestions and missing information panel.
+
+Important constraints:
+
+- Do not invent backend endpoints or response structures.
+- Do not implement fake API behavior.
+- Do not add unnecessary dependencies.
+- Do not implement authentication before we agree on its integration.
+- Do not modify backend files.
+- Preserve the current frontend foundation.
+- Keep all work on `frontend-dev`.
+
+The backend developer is preparing the actual API contract. We will integrate only after reviewing it.
+
+For now, deliver the frontend architecture and UI implementation plan. Do not edit files until the plan is reviewed and approved.
+
 Our target is a working MVP covering project creation, AI analysis, structured requirements, missing information, questions, suggestions and user confirmation.
 
 Please don't add unrelated features or make architectural changes without discussing them first.
