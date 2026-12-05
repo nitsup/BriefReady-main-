@@ -139,6 +139,7 @@ feedback/admin endpoints, health reporting, optional PostgreSQL storage, CORS co
 
 Adaption note: adaption is included and isolated behind the provider abstraction. The published SDK documents dataset APIs, not text inference; the adapter reports that limitation explicitly rather than treating dataset operations as brief generation. The deterministic mock provider is the default and is covered by the tests.
 
+_--------- here is the prompt ------------
 
 We are now developing the actual Brief Ready application, not just a backend prototype.
 
