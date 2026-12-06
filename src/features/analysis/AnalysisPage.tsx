@@ -33,7 +33,11 @@ export function AnalysisPage() {
   const [isInfoOpen, setIsInfoOpen] = useState(false);
 
   useEffect(() => {
-    return () => abortController.current?.abort();
+    return () => {
+      const controller = abortController.current;
+      abortController.current = null;
+      controller?.abort();
+    };
   }, []);
 
   async function handleSubmit(description: string, preset: Preset) {
@@ -43,11 +47,16 @@ export function AnalysisPage() {
     setIsLoading(true);
     const controller = new AbortController();
     abortController.current = controller;
+    const isActiveRequest = () =>
+      abortController.current === controller && !controller.signal.aborted;
 
     try {
       const analysis: AnalyzeResponse = await streamAnalysis(
         { original_text: description, preset },
         (nextStatus) => {
+          if (!isActiveRequest()) {
+            return;
+          }
           setStatus(
             nextStatus === "started"
               ? "Connected. Analyzing your description…"
@@ -58,10 +67,16 @@ export function AnalysisPage() {
         },
         controller.signal,
       );
+      if (!isActiveRequest()) {
+        return;
+      }
       setAnalysis(analysis);
       navigate("/workspace");
     } catch (caughtError) {
-      if (!(caughtError instanceof Error && caughtError.name === "AbortError")) {
+      if (
+        isActiveRequest() &&
+        !(caughtError instanceof Error && caughtError.name === "AbortError")
+      ) {
         setError(getErrorMessage(caughtError));
       }
     } finally {
@@ -74,8 +89,9 @@ export function AnalysisPage() {
   }
 
   function cancelAnalysis() {
-    abortController.current?.abort();
+    const controller = abortController.current;
     abortController.current = null;
+    controller?.abort();
     setIsLoading(false);
     setStatus("");
   }

@@ -13,6 +13,8 @@ export async function* readServerSentEvents(
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let streamEnded = false;
+  let readFailed = false;
 
   try {
     while (true) {
@@ -31,6 +33,7 @@ export async function* readServerSentEvents(
       }
 
       if (done) {
+        streamEnded = true;
         const event = parseEventBlock(buffer);
         if (event) {
           yield event;
@@ -38,8 +41,17 @@ export async function* readServerSentEvents(
         return;
       }
     }
+  } catch (error) {
+    readFailed = true;
+    throw error;
   } finally {
-    reader.releaseLock();
+    try {
+      if (!streamEnded && !readFailed) {
+        await reader.cancel();
+      }
+    } finally {
+      reader.releaseLock();
+    }
   }
 }
 

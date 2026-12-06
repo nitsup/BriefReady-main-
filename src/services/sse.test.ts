@@ -59,4 +59,31 @@ describe("readServerSentEvents", () => {
       "The server returned an empty event stream.",
     );
   });
+
+  it("cancels the underlying stream when iteration ends early", async () => {
+    let cancelled = false;
+    const encoder = new TextEncoder();
+    const response = new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode("event: status\ndata: {\"status\":\"started\"}\n\n"),
+          );
+        },
+        cancel() {
+          cancelled = true;
+        },
+      }),
+      { headers: { "Content-Type": "text/event-stream" } },
+    );
+    const events = readServerSentEvents(response);
+
+    await expect(events.next()).resolves.toEqual({
+      done: false,
+      value: { event: "status", data: '{"status":"started"}' },
+    });
+    await events.return(undefined);
+
+    expect(cancelled).toBe(true);
+  });
 });

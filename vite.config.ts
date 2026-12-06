@@ -7,6 +7,8 @@ export default defineConfig({
   test: {
     environment: "jsdom",
     setupFiles: ["./src/test/setup.ts"],
+    fileParallelism: false,
+    maxWorkers: 1,
     restoreMocks: true,
     unstubEnvs: true,
   },
