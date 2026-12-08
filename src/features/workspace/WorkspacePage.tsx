@@ -19,6 +19,7 @@ import { DraftBrief } from "./DraftBrief";
 import { MissingInformationPanel } from "./MissingInformationPanel";
 import { RequirementsPanel } from "./RequirementsPanel";
 import { SuggestionsPanel } from "./SuggestionsPanel";
+import { ProjectConversations } from "./ProjectConversations";
 
 function WorkspaceEmptyState({ projectId = "" }: { projectId?: string }) {
   return (
@@ -119,10 +120,9 @@ export function AnalysisWorkspace({ analysis }: WorkspacePageProps) {
             </p>
           </Card>
 
-          <Notice title="Assumptions and conflicts are not reported" tone="warning">
-            The current API has no fields for assumptions or conflicting
-            requirements. Their absence here does not mean none exist; review the
-            source text and clarify open points with your team.
+          <Notice title="This analysis snapshot omits assumptions and conflicts" tone="warning">
+            Their absence here does not mean none exist. Review Project discovery
+            above for conversation-based assumptions, conflicts, and open points.
           </Notice>
 
           <RequirementsPanel analysis={analysis} />
@@ -260,6 +260,15 @@ export function WorkspacePage() {
           New analysis
         </Button>
       </div>
+
+      {session?.access_token && session.user.id && (
+        <ProjectConversations
+          accessToken={session.access_token}
+          key={`${projectId}:${session.user.id}`}
+          projectId={projectId}
+          userId={session.user.id}
+        />
+      )}
 
       {runs.length > 0 && (
         <div className="mb-6">

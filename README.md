@@ -59,10 +59,19 @@ Cloudflare Pages environment settings for deployment:
 VITE_API_BASE_URL=https://your-backend-host
 ```
 
-`VITE_API_BASE_URL` is used by the project and analysis services. The browser
-sends the documented authenticated project and analysis-run requests. A saved
-analysis is requested from `POST /api/projects/{project_id}/analysis-runs`; the
-backend returns the completed result rather than incremental generated text.
+`VITE_API_BASE_URL` is used by the project, analysis, and conversation services.
+The browser sends authenticated project, analysis-run, and project-conversation
+requests. A saved analysis is requested from
+`POST /api/projects/{project_id}/analysis-runs`; the backend returns the
+completed result rather than incremental generated text.
+
+Project discovery uses `POST /api/projects/{project_id}/conversations` and
+`GET /api/projects/{project_id}/conversations`, retrieves a selected conversation
+with `GET /api/projects/{project_id}/conversations/{conversation_id}`, and
+submits turns to its `/messages` route. Each message includes a client
+idempotency key and the expected discovery-state version. The backend persists
+user/assistant messages and state atomically; failed AI requests are reported
+and are not represented as saved replies.
 
 `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` configure Supabase Auth in the
 browser. The anon/publishable key is public by design; never use a service-role
@@ -119,12 +128,16 @@ persistent feedback storage.
   database policies; the frontend does not accept or set project owner IDs.
 - Projects can be listed, created, retrieved, updated, and deleted. Analysis
   runs are persisted under a project and are reloaded when its workspace opens.
+- Project discovery conversations can be created, switched, renamed, archived,
+  restored, and continued after refresh. Their ordered messages and versioned
+  state are persisted by the backend.
+- Discovery state separates quote-backed user-stated facts, unresolved
+  questions, assumptions, conflicts, and AI suggestions. Suggestions remain
+  pending until the user explicitly approves or rejects them.
 - The workspace displays confirmed source quotes, unclear wording, missing
   information, the draft brief, deliverables checklist, and client questions
   returned by the backend.
 - The frontend does not simulate persistence or fabricate analysis data.
-  Production use requires the backend authentication/project endpoints and
+  Production use requires the backend conversation endpoints and the new
   database migration to be deployed and configured separately. No production
   backend or database changes are made by this frontend project.
-- Suggestion approval, conflicts, assumptions, and conversational replies
-  remain outside the implemented API contract.

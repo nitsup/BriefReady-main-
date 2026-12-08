@@ -70,8 +70,8 @@ export function AssistantPanel({ analysis }: AssistantPanelProps) {
       )}
 
       <p className="mt-5 border-t border-slate-100 pt-4 text-xs leading-5 text-slate-500">
-        These are generated prompts, not a live conversation. Replies are not
-        sent to the backend.
+        These prompts are part of this saved analysis, not conversation messages.
+        Use Project discovery above to answer questions in a persisted conversation.
       </p>
     </Card>
   );

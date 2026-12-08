@@ -16,11 +16,12 @@ export function SuggestionsPanel() {
             Suggestions
           </h2>
           <p className="mt-1 text-sm leading-6 text-slate-600">
-            The current analysis API does not return suggestions or approval
-            actions. Nothing here has been inferred or added to your brief.
+            This saved analysis snapshot does not contain suggestions. Review
+            Project discovery above for AI proposals and decide whether to approve
+            or reject each one.
           </p>
           <p className="mt-3 text-xs font-medium text-slate-500">
-            Suggestions will appear when the backend contract supports them.
+            Proposals stay separate from confirmed information until you approve them.
           </p>
         </div>
       </div>

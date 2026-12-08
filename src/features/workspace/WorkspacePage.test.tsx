@@ -26,6 +26,10 @@ vi.mock("../../services/projects", () => ({
   listAnalysisRuns: vi.fn(),
 }));
 
+vi.mock("./ProjectConversations", () => ({
+  ProjectConversations: () => <div>Project discovery</div>,
+}));
+
 const response: AnalyzeResponse = {
   original_text: "Build a website with a contact page. Make it modern.",
   preset: "website",
@@ -109,13 +113,15 @@ describe("AnalysisWorkspace", () => {
 
     expect(screen.getByRole("heading", { name: "Draft brief" })).toBeInTheDocument();
     expect(screen.getByText(/Confirmed requirements:/)).toBeInTheDocument();
-    expect(screen.getByText(/Assumptions and conflicts are not reported/)).toBeInTheDocument();
     expect(
-      screen.getByText(/Their absence here does not mean none exist/),
+      screen.getByText(/This analysis snapshot omits assumptions and conflicts/),
     ).toBeInTheDocument();
+    expect(
+      screen.getAllByText(/Review Project discovery above/).length,
+    ).toBeGreaterThan(0);
   });
 
-  it("explains unsupported suggestions instead of showing invented items", () => {
+  it("distinguishes saved analysis from actionable conversation suggestions", () => {
     render(
       <MemoryRouter>
         <AnalysisWorkspace analysis={response} />
@@ -123,8 +129,8 @@ describe("AnalysisWorkspace", () => {
     );
 
     expect(
-      screen.getAllByText(/does not return suggestions or approval actions/i).length,
-    ).toBeGreaterThan(0);
+      screen.getByText(/This saved analysis snapshot does not contain suggestions/),
+    ).toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: /accept|reject suggestion/i }),
     ).not.toBeInTheDocument();
