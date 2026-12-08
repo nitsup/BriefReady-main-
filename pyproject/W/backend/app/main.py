@@ -5,14 +5,16 @@ import logging
 from collections.abc import AsyncIterator
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 from fastapi.exceptions import RequestValidationError
 
 from app.config import Settings, get_settings
+from app.auth import VerifiedUser, get_verified_user
 from app.schemas import (
+    AnalysisRunRecord,
     AnalyzeRequest,
     AnalyzeResponse,
     ErrorResponse,
@@ -20,6 +22,9 @@ from app.schemas import (
     FeedbackRecord,
     FeedbackStatusUpdate,
     HealthResponse,
+    ProjectCreate,
+    ProjectRecord,
+    ProjectUpdate,
 )
 from app.services.ai_provider import (
     AIProviderError,
@@ -34,6 +39,11 @@ from app.storage import (
     StorageUnavailable,
     create_feedback_repository,
 )
+from app.supabase_storage import (
+    SupabaseRepository,
+    SupabaseTokenRejected,
+    SupabaseUnavailable,
+)
 
 logger = logging.getLogger("briefready")
 
@@ -44,12 +54,51 @@ app.add_middleware(
     allow_origins=settings.cors_origin_list,
     allow_origin_regex=r"https://[a-zA-Z0-9-]+\.pages\.dev",
     allow_credentials=False,
-    allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Admin-Key"],
     expose_headers=["X-Analysis-Source"],
 )
 
 feedback_repository = create_feedback_repository(settings)
+
+
+def get_supabase_repository(
+    app_settings: Settings = Depends(get_settings),
+) -> SupabaseRepository:
+    """Create a repository without retaining any request-specific JWT."""
+    try:
+        return SupabaseRepository(app_settings)
+    except SupabaseUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+def _supabase_http_error(exc: SupabaseUnavailable | SupabaseTokenRejected) -> HTTPException:
+    if isinstance(exc, SupabaseTokenRejected):
+        return HTTPException(
+            status_code=401,
+            detail="The authenticated database request was rejected.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return HTTPException(status_code=503, detail="Project storage is unavailable.")
+
+
+def _analysis_http_error(exc: AIProviderError) -> HTTPException:
+    if isinstance(exc, AIProviderRateLimitError):
+        headers = (
+            {"Retry-After": exc.retry_after}
+            if exc.retry_after and exc.retry_after.isdigit()
+            else None
+        )
+        return HTTPException(
+            status_code=429,
+            detail="The AI provider rate limit was reached.",
+            headers=headers,
+        )
+    if isinstance(exc, AIProviderTimeoutError):
+        return HTTPException(status_code=504, detail="The AI provider request timed out.")
+    if isinstance(exc, AIProviderUpstreamError):
+        return HTTPException(status_code=502, detail=str(exc))
+    return HTTPException(status_code=503, detail=str(exc))
 
 
 @app.exception_handler(HTTPException)
@@ -138,7 +187,11 @@ async def health() -> HealthResponse:
 
 
 @app.post("/api/analyze", response_model=AnalyzeResponse)
-async def analyze(payload: AnalyzeRequest, response: Response) -> AnalyzeResponse:
+async def analyze(
+    payload: AnalyzeRequest,
+    response: Response,
+    _user: VerifiedUser = Depends(get_verified_user),
+) -> AnalyzeResponse:
     """Analyze client text and return only quote-verified confirmed details."""
     if len(payload.original_text) > settings.max_request_characters:
         raise HTTPException(
@@ -149,34 +202,23 @@ async def analyze(payload: AnalyzeRequest, response: Response) -> AnalyzeRespons
         result, source = await _analyze(payload)
         response.headers["X-Analysis-Source"] = source
         return result
-    except AIProviderRateLimitError as exc:
-        logger.warning("AI provider rate limit reached.")
-        headers = (
-            {"Retry-After": exc.retry_after}
-            if exc.retry_after and exc.retry_after.isdigit()
-            else None
-        )
-        raise HTTPException(
-            status_code=429,
-            detail="The AI provider rate limit was reached.",
-            headers=headers,
-        ) from exc
-    except AIProviderTimeoutError as exc:
-        logger.warning("AI provider request timed out.")
-        raise HTTPException(
-            status_code=504,
-            detail="The AI provider request timed out.",
-        ) from exc
-    except AIProviderUpstreamError as exc:
-        logger.error("AI provider returned an invalid response: %s", exc)
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except AIProviderError as exc:
-        logger.warning("AI provider could not analyze request: %s", exc)
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        if isinstance(exc, AIProviderRateLimitError):
+            logger.warning("AI provider rate limit reached.")
+        elif isinstance(exc, AIProviderTimeoutError):
+            logger.warning("AI provider request timed out.")
+        elif isinstance(exc, AIProviderUpstreamError):
+            logger.error("AI provider returned an invalid response: %s", exc)
+        else:
+            logger.warning("AI provider could not analyze request: %s", exc)
+        raise _analysis_http_error(exc) from exc
 
 
 @app.post("/api/analyze/stream")
-async def analyze_stream(payload: AnalyzeRequest) -> StreamingResponse:
+async def analyze_stream(
+    payload: AnalyzeRequest,
+    _user: VerifiedUser = Depends(get_verified_user),
+) -> StreamingResponse:
     """Stream analysis progress and the final result as Server-Sent Events."""
     if len(payload.original_text) > settings.max_request_characters:
         raise HTTPException(
@@ -222,6 +264,169 @@ async def analyze_stream(payload: AnalyzeRequest) -> StreamingResponse:
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.post(
+    "/api/projects",
+    response_model=ProjectRecord,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_project(
+    payload: ProjectCreate,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> ProjectRecord:
+    """Create a project; Supabase derives owner_id from the caller JWT."""
+    try:
+        return await repository.create_project(user.access_token, payload)
+    except (SupabaseUnavailable, SupabaseTokenRejected) as exc:
+        raise _supabase_http_error(exc) from exc
+
+
+@app.get("/api/projects", response_model=list[ProjectRecord])
+async def list_projects(
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> list[ProjectRecord]:
+    """List only projects visible through the caller's Supabase RLS context."""
+    try:
+        return await repository.list_projects(user.access_token)
+    except (SupabaseUnavailable, SupabaseTokenRejected) as exc:
+        raise _supabase_http_error(exc) from exc
+
+
+@app.get("/api/projects/{project_id}", response_model=ProjectRecord)
+async def get_project(
+    project_id: UUID,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> ProjectRecord:
+    """Read an owned project; RLS-hidden projects are returned as not found."""
+    try:
+        record = await repository.get_project(user.access_token, project_id)
+    except (SupabaseUnavailable, SupabaseTokenRejected) as exc:
+        raise _supabase_http_error(exc) from exc
+    if record is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    return record
+
+
+@app.patch("/api/projects/{project_id}", response_model=ProjectRecord)
+async def update_project(
+    project_id: UUID,
+    payload: ProjectUpdate,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> ProjectRecord:
+    """Update an owned project without allowing owner reassignment."""
+    try:
+        record = await repository.update_project(user.access_token, project_id, payload)
+    except (SupabaseUnavailable, SupabaseTokenRejected) as exc:
+        raise _supabase_http_error(exc) from exc
+    if record is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    return record
+
+
+@app.delete("/api/projects/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_project(
+    project_id: UUID,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> Response:
+    """Delete an owned project; its analysis runs cascade in the approved schema."""
+    try:
+        deleted = await repository.delete_project(user.access_token, project_id)
+    except (SupabaseUnavailable, SupabaseTokenRejected) as exc:
+        raise _supabase_http_error(exc) from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@app.post(
+    "/api/projects/{project_id}/analysis-runs",
+    response_model=AnalysisRunRecord,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_analysis_run(
+    project_id: UUID,
+    payload: AnalyzeRequest,
+    response: Response,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> AnalysisRunRecord:
+    """Analyze and persist a result only after verifying project ownership."""
+    if len(payload.original_text) > settings.max_request_characters:
+        raise HTTPException(
+            status_code=422,
+            detail=f"original_text must not exceed {settings.max_request_characters} characters.",
+        )
+    try:
+        project = await repository.get_project(user.access_token, project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        result, source = await _analyze(payload)
+        saved = await repository.create_analysis_run(
+            user.access_token,
+            project_id,
+            payload,
+            result,
+        )
+        if saved.project_id != project_id:
+            raise SupabaseUnavailable("Supabase returned an analysis for another project.")
+        response.headers["X-Analysis-Source"] = source
+        return saved
+    except (SupabaseUnavailable, SupabaseTokenRejected) as exc:
+        raise _supabase_http_error(exc) from exc
+    except AIProviderError as exc:
+        raise _analysis_http_error(exc) from exc
+
+
+@app.get(
+    "/api/projects/{project_id}/analysis-runs",
+    response_model=list[AnalysisRunRecord],
+)
+async def list_analysis_runs(
+    project_id: UUID,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> list[AnalysisRunRecord]:
+    """List analysis history only after checking project visibility."""
+    try:
+        project = await repository.get_project(user.access_token, project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        return await repository.list_analysis_runs(user.access_token, project_id)
+    except (SupabaseUnavailable, SupabaseTokenRejected) as exc:
+        raise _supabase_http_error(exc) from exc
+
+
+@app.get(
+    "/api/projects/{project_id}/analysis-runs/{run_id}",
+    response_model=AnalysisRunRecord,
+)
+async def get_analysis_run(
+    project_id: UUID,
+    run_id: UUID,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> AnalysisRunRecord:
+    """Read an analysis run constrained to an owned project."""
+    try:
+        project = await repository.get_project(user.access_token, project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        record = await repository.get_analysis_run(
+            user.access_token,
+            project_id,
+            run_id,
+        )
+    except (SupabaseUnavailable, SupabaseTokenRejected) as exc:
+        raise _supabase_http_error(exc) from exc
+    if record is None:
+        raise HTTPException(status_code=404, detail="Analysis run not found.")
+    return record
 
 
 @app.post("/api/feedback", response_model=FeedbackRecord, status_code=201)

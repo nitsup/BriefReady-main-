@@ -59,13 +59,17 @@ The development server binds only to loopback; it is not exposed to the LAN.
 ## API
 
 - `GET /health` reports service version, provider configuration, and database availability.
-- `POST /api/analyze` analyzes `{"original_text": "...", "preset": "website"}`. Presets: `website`, `mobile_app`, `ui_ux_design`, and `general`.
-- `POST /api/analyze/stream` accepts the same payload and emits Server-Sent Events: `status`, `result`, `done` (or `error`). The `status` payload identifies `analysis_source`; this endpoint sends a complete result, not token-by-token model output.
+- `POST /api/analyze` analyzes `{"original_text": "...", "preset": "website"}`. Presets: `website`, `mobile_app`, `ui_ux_design`, and `general`. Requires a Supabase bearer access token.
+- `POST /api/analyze/stream` accepts the same payload and emits Server-Sent Events: `status`, `result`, `done` (or `error`). Requires a Supabase bearer access token. The `status` payload identifies `analysis_source`; this endpoint sends a complete result, not token-by-token model output.
+- `POST /api/projects`, `GET /api/projects`, `GET /api/projects/{project_id}`, `PATCH /api/projects/{project_id}`, and `DELETE /api/projects/{project_id}` provide authenticated, owner-scoped project operations.
+- `POST /api/projects/{project_id}/analysis-runs` analyzes and persists a result for an owned project. `GET /api/projects/{project_id}/analysis-runs` and `GET /api/projects/{project_id}/analysis-runs/{run_id}` read its owner-scoped history.
 - `POST /api/feedback` accepts a name, valid email, feedback type, message, and optional context.
 - `GET /api/admin/feedback` and `PATCH /api/admin/feedback/{feedback_id}` require `X-Admin-Key`.
 
 The analysis keeps confirmed details grounded in explicit source fragments. Each confirmed/unclear quote is normalized and substring-verified against the original text; verified matches include half-open character offsets. Unverified items are excluded from confirmed brief/checklist content. Missing decisions are preset-aware and displayed as **To be confirmed**. Briefs and questions include email and WhatsApp/chat variants.
 `POST /api/analyze` returns `X-Analysis-Source: adaption` for live model output or `X-Analysis-Source: deterministic_fallback` when the explicitly selected offline provider is used. This header is exposed through CORS.
+
+Private routes require `Authorization: Bearer <Supabase access token>`. The backend verifies the token signature, issuer, audience, expiry, and UUID subject. Project data requests send the public anon/publishable key and that same caller JWT to Supabase REST, where the approved row-level security policies enforce ownership. The owner ID is never accepted from project-create or project-update bodies. The health endpoint and public feedback submission remain unauthenticated; admin feedback continues to use `X-Admin-Key`.
 
 ## Configuration
 
@@ -81,6 +85,9 @@ All settings are optional process environment variables:
 | `ADAPTION_TIMEOUT_SECONDS` | `30` | Per-request timeout passed to the SDK; allowed range is 1–180 seconds. |
 | `CORS_ORIGINS` | unset | Comma-separated explicit frontend origins. `https://<project>.pages.dev` origins are also allowed. |
 | `MAX_REQUEST_CHARACTERS` | `20000` | Maximum analysis input length. |
+| `SUPABASE_URL` | unset | HTTPS URL of the Supabase project; required for authenticated requests. |
+| `SUPABASE_ANON_KEY` | unset | Public anon/publishable key sent as the Supabase `apikey` header; never use a service-role key here. |
+| `SUPABASE_JWT_AUDIENCE` | `authenticated` | Expected audience for Supabase access tokens. The current verifier accepts ES256 tokens using the project JWKS. |
 
 With no `DATABASE_URL`, feedback uses an in-memory repository (suitable for tests and development only). Set `DATABASE_URL` to Render PostgreSQL for durable production feedback. The feedback table is created idempotently on first database use.
 
@@ -93,6 +100,8 @@ uvicorn app.main:app --host 0.0.0.0 --port $PORT
 ```
 
 Set `DATABASE_URL` to the Render PostgreSQL internal URL and configure `ADMIN_API_KEY`, `CORS_ORIGINS`, and provider settings in the Render dashboard. To enable live analysis, set `AI_PROVIDER=adaption`, `ADAPTION_API_KEY`, and `ADAPTION_MODEL` to values configured in the Adaption account. Host the frontend on Cloudflare Pages and set its exact origin in `CORS_ORIGINS` if it is not a `pages.dev` hostname.
+
+For authenticated project storage, configure `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `SUPABASE_JWT_AUDIENCE` in the backend environment, and ensure the Supabase project issues ES256 access tokens. Apply the already-approved projects/analysis-runs migration through the authorized database workflow; this backend change does not apply migrations.
 
 ## Round 2 architecture notes
 
