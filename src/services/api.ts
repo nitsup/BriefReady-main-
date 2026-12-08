@@ -1,3 +1,5 @@
+import { getSupabaseClient } from "./supabase";
+
 interface ApiConfig {
   baseUrl: string | null;
 }
@@ -31,10 +33,75 @@ export function getApiUrl(path: string): string {
   }
 
   try {
-    return new URL(path.replace(/^\/+/, ""), `${baseUrl}/`).toString();
-  } catch {
+    const parsedBaseUrl = new URL(baseUrl);
+    const isLocalhost =
+      parsedBaseUrl.hostname === "localhost" ||
+      parsedBaseUrl.hostname === "127.0.0.1" ||
+      parsedBaseUrl.hostname === "[::1]";
+    if (
+      parsedBaseUrl.username ||
+      parsedBaseUrl.password ||
+      (parsedBaseUrl.protocol !== "https:" &&
+        !(isLocalhost && parsedBaseUrl.protocol === "http:"))
+    ) {
+      throw new ApiError(
+        "The API address must use HTTPS except for local development.",
+        0,
+      );
+    }
+
+    return new URL(
+      path.replace(/^\/+/, ""),
+      `${parsedBaseUrl.toString().replace(/\/+$/, "")}/`,
+    ).toString();
+  } catch (error) {
+    if (error instanceof ApiError) {
+      throw error;
+    }
     throw new ApiError("VITE_API_BASE_URL must be a valid absolute URL.", 0);
   }
+}
+
+export async function authenticatedFetch(
+  path: string,
+  accessToken: string,
+  userId: string,
+  init: RequestInit = {},
+): Promise<Response> {
+  const url = getApiUrl(path);
+  const response = await fetch(url, createAuthenticatedInit(accessToken, init));
+  const method = (init.method ?? "GET").toUpperCase();
+  if (
+    response.status !== 401 ||
+    (method !== "GET" && method !== "HEAD") ||
+    init.signal?.aborted
+  ) {
+    return response;
+  }
+
+  const { data, error } = await getSupabaseClient().auth.refreshSession();
+  if (
+    error ||
+    data.session?.user.id !== userId ||
+    !data.session.access_token ||
+    data.session.access_token === accessToken
+  ) {
+    return response;
+  }
+
+  return fetch(
+    url,
+    createAuthenticatedInit(data.session.access_token, init),
+  );
+}
+
+function createAuthenticatedInit(
+  accessToken: string,
+  init: RequestInit,
+): RequestInit {
+  const headers = new Headers(init.headers);
+  headers.set("Authorization", `Bearer ${accessToken}`);
+  return { ...init, headers };
 }
 
 export async function throwApiError(response: Response): Promise<never> {

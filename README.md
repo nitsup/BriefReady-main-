@@ -19,10 +19,14 @@ npm install
 npm run dev
 ```
 
-For local backend integration, create `.env.local` (it is ignored by Git) with:
+For local backend and authentication integration, create `.env.local` (it is
+ignored by Git) with the public configuration names below:
 
 ```text
 VITE_API_BASE_URL=http://127.0.0.1:8000
+VITE_SUPABASE_URL=
+VITE_SUPABASE_ANON_KEY=
+VITE_TURNSTILE_SITE_KEY=
 ```
 
 The existing `.env` is not needed for this setting and should be left untouched.
@@ -55,13 +59,38 @@ Cloudflare Pages environment settings for deployment:
 VITE_API_BASE_URL=https://your-backend-host
 ```
 
-`VITE_API_BASE_URL` is used by the analysis service. The browser sends the
-documented `POST /api/analyze/stream` request and reads `status`, `result`,
-`done`, and `error` Server-Sent Events. The backend currently sends a complete
-analysis result rather than incremental generated text.
+`VITE_API_BASE_URL` is used by the project and analysis services. The browser
+sends the documented authenticated project and analysis-run requests. A saved
+analysis is requested from `POST /api/projects/{project_id}/analysis-runs`; the
+backend returns the completed result rather than incremental generated text.
+
+`VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` configure Supabase Auth in the
+browser. The anon/publishable key is public by design; never use a service-role
+key. Configure email confirmation, the Google provider, and these allowed
+redirect URLs in Supabase Auth:
+
+- `http://localhost:5173/auth/callback`
+- `http://localhost:5173/reset-password`
+- `https://briefready.webraiser.co.in/auth/callback`
+- `https://briefready.webraiser.co.in/reset-password`
+
+Configure the Google OAuth client and allowed callback URL in the Google
+provider settings. The redirect URL registered with Google is Supabase's
+provider callback URL shown in the Supabase dashboard, not the frontend URL.
+
+`VITE_TURNSTILE_SITE_KEY` is the public Cloudflare Turnstile sitekey. Enable
+Turnstile CAPTCHA in Supabase Auth and configure its secret only in the
+Supabase dashboard. Allow `localhost` and `briefready.webraiser.co.in` in the
+Turnstile widget. The Turnstile secret must never be placed in frontend
+configuration.
 
 Never put secrets, admin credentials, or privileged keys in `VITE_*` variables:
 frontend environment values are public in the built client.
+
+Account deletion is not available in the frontend. It requires a backend
+operation that removes the authenticated user and their owned data with
+explicit confirmation and defined cascade behavior; never delete the auth
+identity directly from the browser.
 
 ## Local backend integration
 
@@ -82,11 +111,20 @@ persistent feedback storage.
 
 - The analysis form accepts a description and the backend-supported project
   preset (`website`, `mobile_app`, `ui_ux_design`, or `general`).
+- Supabase Auth provides email/password registration and login, email
+  verification, Google OAuth, password recovery, persistent session
+  restoration, and logout.
+- Private project and analysis-run requests use the current Supabase access
+  token as a bearer token. Ownership enforcement remains in the backend and
+  database policies; the frontend does not accept or set project owner IDs.
+- Projects can be listed, created, retrieved, updated, and deleted. Analysis
+  runs are persisted under a project and are reloaded when its workspace opens.
 - The workspace displays confirmed source quotes, unclear wording, missing
   information, the draft brief, deliverables checklist, and client questions
   returned by the backend.
-- Analysis results are held in frontend memory only and are cleared on refresh.
-  The backend does not currently expose project persistence, user
-  authentication, suggestion approval, conflicts, assumptions, or a
-  conversational reply API. The frontend does not simulate those features or
-  fabricate analysis data.
+- The frontend does not simulate persistence or fabricate analysis data.
+  Production use requires the backend authentication/project endpoints and
+  database migration to be deployed and configured separately. No production
+  backend or database changes are made by this frontend project.
+- Suggestion approval, conflicts, assumptions, and conversational replies
+  remain outside the implemented API contract.

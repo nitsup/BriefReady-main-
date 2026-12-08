@@ -1,11 +1,20 @@
-import { BrowserRouter, Route, Routes } from "react-router-dom";
+import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { AppShell } from "../components/layout/AppShell";
 import { AnalysisPage } from "../features/analysis/AnalysisPage";
+import {
+  AuthCallbackPage,
+  ForgotPasswordPage,
+  LoginPage,
+  RequireAuth,
+  ResetPasswordPage,
+  SignupPage,
+} from "../features/auth/AuthPages";
 import { DashboardPage } from "../features/dashboard/DashboardPage";
 import { AccountSettingsPage } from "../features/settings/AccountSettingsPage";
 import { WorkspacePage } from "../features/workspace/WorkspacePage";
 import { ButtonLink } from "../components/ui/Button";
 import { AnalysisSessionProvider } from "./AnalysisSession";
+import { AuthSessionProvider, useAuthSession } from "./AuthSession";
 
 function NotFoundPage() {
   return (
@@ -20,20 +29,38 @@ function NotFoundPage() {
   );
 }
 
-export function AppRoutes() {
+function SessionRoutes() {
+  const { session } = useAuthSession();
+
   return (
-    <BrowserRouter>
-      <AnalysisSessionProvider>
-        <Routes>
+    <AnalysisSessionProvider key={session?.user.id ?? "signed-out"}>
+      <Routes>
+        <Route element={<LoginPage />} path="/login" />
+        <Route element={<SignupPage />} path="/signup" />
+        <Route element={<ForgotPasswordPage />} path="/forgot-password" />
+        <Route element={<AuthCallbackPage />} path="/auth/callback" />
+        <Route element={<ResetPasswordPage />} path="/reset-password" />
+        <Route element={<RequireAuth />}>
           <Route element={<AppShell />}>
             <Route element={<DashboardPage />} index />
             <Route element={<AnalysisPage />} path="new" />
-            <Route element={<WorkspacePage />} path="workspace" />
+            <Route element={<WorkspacePage />} path="projects/:projectId" />
+            <Route element={<Navigate replace to="/" />} path="workspace" />
             <Route element={<AccountSettingsPage />} path="settings" />
             <Route element={<NotFoundPage />} path="*" />
           </Route>
-        </Routes>
-      </AnalysisSessionProvider>
+        </Route>
+      </Routes>
+    </AnalysisSessionProvider>
+  );
+}
+
+export function AppRoutes() {
+  return (
+    <BrowserRouter>
+      <AuthSessionProvider>
+        <SessionRoutes />
+      </AuthSessionProvider>
     </BrowserRouter>
   );
 }

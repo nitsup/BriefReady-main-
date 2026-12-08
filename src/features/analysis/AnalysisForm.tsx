@@ -29,6 +29,7 @@ const presets: { value: Preset; label: string; description: string }[] = [
 
 interface AnalysisFormProps {
   isLoading: boolean;
+  isReady: boolean;
   status: string;
   error: string | null;
   onSubmit: (description: string, preset: Preset) => void;
@@ -37,6 +38,7 @@ interface AnalysisFormProps {
 
 export function AnalysisForm({
   isLoading,
+  isReady,
   status,
   error,
   onSubmit,
@@ -47,7 +49,7 @@ export function AnalysisForm({
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    onSubmit(description.trim(), preset);
+    onSubmit(description, preset);
   }
 
   function handlePresetChange(value: string) {
@@ -57,7 +59,7 @@ export function AnalysisForm({
     }
   }
 
-  const canSubmit = description.trim().length > 0 && !isLoading;
+  const canSubmit = description.trim().length > 0 && isReady && !isLoading;
 
   return (
     <form className="space-y-7" onSubmit={handleSubmit}>
@@ -144,8 +146,8 @@ export function AnalysisForm({
 
       <div className="flex flex-col-reverse items-stretch justify-between gap-3 border-t border-slate-100 pt-5 sm:flex-row sm:items-center">
         <p className="max-w-sm text-xs leading-5 text-slate-500">
-          This creates an analysis, not a saved project. Results stay in memory
-          and are cleared on refresh.
+          The analysis is saved to the selected project and remains available
+          when you return.
         </p>
         <Button
           className="sm:min-w-44"

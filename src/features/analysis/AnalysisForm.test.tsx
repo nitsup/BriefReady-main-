@@ -8,6 +8,7 @@ import type { Preset } from "../../types/analysis";
 interface HarnessProps {
   onSubmit: (description: string, preset: Preset) => void;
   isLoading?: boolean;
+  isReady?: boolean;
   error?: string | null;
   onCancel?: () => void;
 }
@@ -15,6 +16,7 @@ interface HarnessProps {
 function FormHarness({
   onSubmit,
   isLoading: initiallyLoading = false,
+  isReady = true,
   error = null,
   onCancel = vi.fn(),
 }: HarnessProps) {
@@ -23,6 +25,7 @@ function FormHarness({
   return (
     <AnalysisForm
       error={error}
+      isReady={isReady}
       isLoading={isLoading}
       onCancel={() => {
         onCancel();
@@ -41,7 +44,7 @@ describe("AnalysisForm", () => {
     expect(screen.getByRole("button", { name: "Analyze brief" })).toBeDisabled();
   });
 
-  it("submits a trimmed description with the selected backend preset", async () => {
+  it("preserves the exact source text with the selected backend preset", async () => {
     const user = userEvent.setup();
     const onSubmit = vi.fn();
     render(<FormHarness onSubmit={onSubmit} />);
@@ -57,7 +60,7 @@ describe("AnalysisForm", () => {
     await user.click(screen.getByRole("button", { name: "Analyze brief" }));
 
     expect(onSubmit).toHaveBeenCalledWith(
-      "Build a site with a contact page.",
+      "  Build a site with a contact page.  ",
       "website",
     );
   });
