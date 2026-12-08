@@ -32,10 +32,10 @@ export function AppShell() {
         <div className="mt-auto rounded-xl border border-slate-200 bg-slate-50 p-4">
           <div className="flex items-center gap-2 text-slate-700">
             <Icon className="h-4 w-4 text-sky-800" name="info" />
-            <p className="text-xs font-semibold">Session-only mode</p>
+            <p className="text-xs font-semibold">Private workspace</p>
           </div>
           <p className="mt-2 text-xs leading-5 text-slate-500">
-            Analysis is not saved and clears on refresh.
+              Your projects are saved to your account.
           </p>
         </div>
       </aside>

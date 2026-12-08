@@ -1,10 +1,30 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { AnalysisSessionProvider } from "../../app/AnalysisSession";
+import { waitFor } from "@testing-library/react";
 import type { AnalyzeResponse } from "../../types/analysis";
 import { AccountSettingsPage } from "../settings/AccountSettingsPage";
 import { AnalysisWorkspace, WorkspacePage } from "./WorkspacePage";
+import {
+  getProject,
+  listAnalysisRuns,
+  type AnalysisRun,
+} from "../../services/projects";
+
+vi.mock("../../app/AuthSession", () => ({
+  useAuthSession: () => ({
+    session: {
+      access_token: "test-user-jwt",
+      user: { id: "user-1", email: "person@example.com" },
+    },
+  }),
+}));
+
+vi.mock("../../services/projects", () => ({
+  getProject: vi.fn(),
+  listAnalysisRuns: vi.fn(),
+}));
 
 const response: AnalyzeResponse = {
   original_text: "Build a website with a contact page. Make it modern.",
@@ -110,38 +130,147 @@ describe("AnalysisWorkspace", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("does not simulate a signed-in account", () => {
+  it("shows the authenticated account and password management", () => {
     render(
       <MemoryRouter>
         <AccountSettingsPage />
       </MemoryRouter>,
     );
 
-    expect(screen.getByText("Sign-in is not connected")).toBeInTheDocument();
+    expect(screen.getByText("person@example.com")).toBeInTheDocument();
     expect(
-      screen.getByText(/No login, registration, or logout behavior is simulated/),
+      screen.getByText(/Passwords and authentication credentials are not stored/),
     ).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /sign in|log in/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Reset password" })).toHaveAttribute(
+      "href",
+      "/forgot-password",
+    );
   });
 
-  it("shows an empty state instead of fabricated saved projects", () => {
+  it("loads saved project history and offers analysis when the project is empty", async () => {
+    vi.mocked(getProject).mockResolvedValue({
+      id: "project-1",
+      owner_id: "user-1",
+      title: "Website",
+      description: "A website project",
+      status: "draft",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+    });
+    vi.mocked(listAnalysisRuns).mockResolvedValue([]);
     render(
-      <MemoryRouter initialEntries={["/workspace"]}>
-        <AnalysisSessionProvider>
-          <Routes>
-            <Route element={<WorkspacePage />} path="/workspace" />
-          </Routes>
-        </AnalysisSessionProvider>
+      <MemoryRouter initialEntries={["/projects/project-1"]}>
+        <Routes>
+          <Route element={<WorkspacePage />} path="/projects/:projectId" />
+        </Routes>
       </MemoryRouter>,
     );
 
     expect(
-      screen.getByRole("heading", { name: "No analysis in this session" }),
+      await screen.findByRole("heading", { name: "Website" }),
     ).toBeInTheDocument();
-    expect(screen.getByText(/Project saving is not available/)).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Start a brief" })).toHaveAttribute(
+    expect(
+      await screen.findByRole("heading", { name: "No saved analysis yet" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Start an analysis" })).toHaveAttribute(
       "href",
-      "/new",
+      "/new?projectId=project-1",
     );
+    await waitFor(() => {
+      expect(getProject).toHaveBeenCalledWith("test-user-jwt", "user-1", "project-1");
+      expect(listAnalysisRuns).toHaveBeenCalledWith("test-user-jwt", "user-1", "project-1");
+    });
+  });
+
+  it("re-fetches persisted analysis history after remounting the project route", async () => {
+    const savedRun: AnalysisRun = {
+      id: "run-1",
+      project_id: "project-1",
+      original_text: response.original_text,
+      preset: response.preset,
+      result: response,
+      created_at: "2026-01-02T10:00:00Z",
+    };
+    vi.mocked(getProject).mockResolvedValue({
+      id: "project-1",
+      owner_id: "user-1",
+      title: "Website",
+      description: "A website project",
+      status: "draft",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+    });
+    vi.mocked(listAnalysisRuns).mockResolvedValue([savedRun]);
+
+    const page = render(
+      <MemoryRouter initialEntries={["/projects/project-1"]}>
+        <Routes>
+          <Route element={<WorkspacePage />} path="/projects/:projectId" />
+        </Routes>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText(response.original_text)).toBeInTheDocument();
+    expect(
+      screen.getByRole("combobox", { name: "Saved analysis" }),
+    ).toHaveDisplayValue(/website/);
+    page.unmount();
+
+    render(
+      <MemoryRouter initialEntries={["/projects/project-1"]}>
+        <Routes>
+          <Route element={<WorkspacePage />} path="/projects/:projectId" />
+        </Routes>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText(response.original_text)).toBeInTheDocument();
+    expect(getProject).toHaveBeenCalledTimes(2);
+    expect(listAnalysisRuns).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not invent a project when the owner-scoped API returns not found", async () => {
+    vi.mocked(getProject).mockRejectedValue(new Error("Project not found."));
+    vi.mocked(listAnalysisRuns).mockResolvedValue([]);
+
+    render(
+      <MemoryRouter initialEntries={["/projects/another-users-project"]}>
+        <Routes>
+          <Route element={<WorkspacePage />} path="/projects/:projectId" />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByRole("heading", { name: "Project unavailable" }))
+      .toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("Project not found.");
+  });
+
+  it("retries loading a project after a temporary request failure", async () => {
+    const user = userEvent.setup();
+    vi.mocked(getProject)
+      .mockRejectedValueOnce(new Error("Project storage is unavailable."))
+      .mockResolvedValueOnce({
+        id: "project-1",
+        owner_id: "user-1",
+        title: "Website",
+        description: "A website project",
+        status: "draft",
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+      });
+    vi.mocked(listAnalysisRuns).mockResolvedValue([]);
+
+    render(
+      <MemoryRouter initialEntries={["/projects/project-1"]}>
+        <Routes>
+          <Route element={<WorkspacePage />} path="/projects/:projectId" />
+        </Routes>
+      </MemoryRouter>,
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Retry loading project" }),
+    );
+
+    expect(await screen.findByRole("heading", { name: "Website" })).toBeInTheDocument();
+    expect(getProject).toHaveBeenCalledTimes(2);
   });
 });

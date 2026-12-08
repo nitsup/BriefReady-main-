@@ -81,7 +81,7 @@ describe("analysis API service", () => {
     );
     const statuses: string[] = [];
 
-    await expect(streamAnalysis(request, (status) => statuses.push(status))).resolves.toEqual(
+    await expect(streamAnalysis(request, "test-user-jwt", "test-user", (status) => statuses.push(status))).resolves.toEqual(
       analysisResponse,
     );
 
@@ -90,19 +90,19 @@ describe("analysis API service", () => {
     expect(url).toBe("https://api.briefready.example/api/analyze/stream");
     expect(init).toMatchObject({
       method: "POST",
-      headers: {
-        Accept: "text/event-stream",
-        "Content-Type": "application/json",
-      },
       body: JSON.stringify(request),
     });
+    const headers = new Headers(init?.headers);
+    expect(headers.get("Accept")).toBe("text/event-stream");
+    expect(headers.get("Content-Type")).toBe("application/json");
+    expect(headers.get("Authorization")).toBe("Bearer test-user-jwt");
     expect(statuses).toEqual(["started", "complete"]);
   });
 
   it("fails clearly without a configured API base URL", async () => {
     vi.stubEnv("VITE_API_BASE_URL", "");
 
-    await expect(streamAnalysis(request, vi.fn())).rejects.toThrow(
+    await expect(streamAnalysis(request, "test-user-jwt", "test-user", vi.fn())).rejects.toThrow(
       "The API address is not configured.",
     );
     expect(fetch).not.toHaveBeenCalled();
@@ -135,7 +135,7 @@ describe("analysis API service", () => {
       ),
     );
 
-    await expect(streamAnalysis(request, vi.fn())).rejects.toMatchObject({
+    await expect(streamAnalysis(request, "test-user-jwt", "test-user", vi.fn())).rejects.toMatchObject({
       name: "ApiError",
       status: 422,
       code: "validation_error",
@@ -154,7 +154,7 @@ describe("analysis API service", () => {
       ]),
     );
 
-    await expect(streamAnalysis(request, vi.fn())).rejects.toMatchObject({
+    await expect(streamAnalysis(request, "test-user-jwt", "test-user", vi.fn())).rejects.toMatchObject({
       name: "ApiError",
       status: 502,
       code: "provider_unavailable",
@@ -166,14 +166,14 @@ describe("analysis API service", () => {
     vi.mocked(fetch).mockResolvedValue(
       streamResponse([responseEvent("result", { original_text: "incomplete" })]),
     );
-    await expect(streamAnalysis(request, vi.fn())).rejects.toThrow(
+    await expect(streamAnalysis(request, "test-user-jwt", "test-user", vi.fn())).rejects.toThrow(
       "The analysis response did not match the API schema.",
     );
 
     vi.mocked(fetch).mockResolvedValue(
       streamResponse([responseEvent("status", { status: "started" })]),
     );
-    await expect(streamAnalysis(request, vi.fn())).rejects.toThrow(
+    await expect(streamAnalysis(request, "test-user-jwt", "test-user", vi.fn())).rejects.toThrow(
       "The analysis stream ended without a result.",
     );
 
@@ -182,7 +182,7 @@ describe("analysis API service", () => {
         headers: { "Content-Type": "application/json" },
       }),
     );
-    await expect(streamAnalysis(request, vi.fn())).rejects.toThrow(
+    await expect(streamAnalysis(request, "test-user-jwt", "test-user", vi.fn())).rejects.toThrow(
       "The server did not return an event stream.",
     );
   });
@@ -192,7 +192,7 @@ describe("analysis API service", () => {
       streamResponse(["event: result\ndata: {not-json}\n\n"]),
     );
 
-    const result = streamAnalysis(request, vi.fn());
+    const result = streamAnalysis(request, "test-user-jwt", "test-user", vi.fn());
     await expect(result).rejects.toBeInstanceOf(ApiError);
     await expect(result).rejects.toThrow(
       "The server returned invalid JSON in its event stream.",

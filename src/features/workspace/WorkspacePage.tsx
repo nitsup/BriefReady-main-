@@ -1,10 +1,18 @@
-import { Link } from "react-router-dom";
-import { useAnalysisSession } from "../../app/AnalysisSession";
-import { ButtonLink } from "../../components/ui/Button";
+import { useEffect, useState } from "react";
+import { Link, useNavigate, useParams } from "react-router-dom";
+import { useAuthSession } from "../../app/AuthSession";
+import { Button, ButtonLink } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
 import { Icon } from "../../components/ui/Icon";
 import { Notice } from "../../components/ui/Notice";
 import type { AnalyzeResponse } from "../../types/analysis";
+import {
+  getProject,
+  listAnalysisRuns,
+  type AnalysisRun,
+  type Project,
+} from "../../services/projects";
+import { ApiError } from "../../services/api";
 import { AssistantPanel } from "./AssistantPanel";
 import { DeliverablesChecklist } from "./DeliverablesChecklist";
 import { DraftBrief } from "./DraftBrief";
@@ -12,22 +20,24 @@ import { MissingInformationPanel } from "./MissingInformationPanel";
 import { RequirementsPanel } from "./RequirementsPanel";
 import { SuggestionsPanel } from "./SuggestionsPanel";
 
-function WorkspaceEmptyState() {
+function WorkspaceEmptyState({ projectId = "" }: { projectId?: string }) {
   return (
     <Card className="mx-auto max-w-2xl px-6 py-12 text-center sm:px-10">
       <span className="mx-auto grid h-12 w-12 place-items-center rounded-xl bg-slate-100 text-slate-600">
         <Icon className="h-6 w-6" name="folder" />
       </span>
       <h1 className="mt-5 text-2xl font-semibold tracking-tight text-slate-950">
-        No analysis in this session
+        No saved analysis yet
       </h1>
       <p className="mx-auto mt-3 max-w-lg text-sm leading-6 text-slate-600">
-        Project saving is not available in the current backend. Start a brief
-        analysis to open a temporary workspace; it will not be stored as a
-        project.
+        This project does not have any saved analysis runs. Start an analysis
+        and its result will appear here.
       </p>
-      <ButtonLink className="mt-6" to="/new">
-        Start a brief
+      <ButtonLink
+        className="mt-6"
+        to={projectId ? `/new?projectId=${encodeURIComponent(projectId)}` : "/new"}
+      >
+        Start an analysis
       </ButtonLink>
     </Card>
   );
@@ -65,8 +75,7 @@ export function AnalysisWorkspace({ analysis }: WorkspacePageProps) {
             Brief analysis
           </h1>
           <p className="mt-2 text-sm text-slate-600">
-            Review the returned analysis. This workspace is not saved and will
-            clear on refresh.
+            Review this saved AI analysis. It remains attached to its project.
           </p>
         </div>
         <span className="inline-flex w-fit items-center gap-2 rounded-full bg-slate-200/70 px-3 py-1.5 text-xs font-medium capitalize text-slate-700">
@@ -132,6 +141,155 @@ export function AnalysisWorkspace({ analysis }: WorkspacePageProps) {
 }
 
 export function WorkspacePage() {
-  const { analysis } = useAnalysisSession();
-  return <AnalysisWorkspace analysis={analysis ?? undefined} />;
+  const { projectId = "" } = useParams();
+  const { session } = useAuthSession();
+  const navigate = useNavigate();
+  const [project, setProject] = useState<Project | null>(null);
+  const [runs, setRuns] = useState<AnalysisRun[]>([]);
+  const [selectedRunId, setSelectedRunId] = useState("");
+  const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [reloadCounter, setReloadCounter] = useState(0);
+  const selectedRun = runs.find((run) => run.id === selectedRunId) ?? runs[0];
+
+  useEffect(() => {
+    const accessToken = session?.access_token;
+    const userId = session?.user.id;
+    if (!accessToken || !userId || !projectId) {
+      return;
+    }
+
+    let active = true;
+    setIsLoading(true);
+    setProject(null);
+    setRuns([]);
+    setSelectedRunId("");
+    setError(null);
+    void Promise.all([
+      getProject(accessToken, userId, projectId),
+      listAnalysisRuns(accessToken, userId, projectId),
+    ])
+      .then(([projectRecord, analysisRuns]) => {
+        if (active) {
+          setProject(projectRecord);
+          setRuns(analysisRuns);
+          setSelectedRunId(analysisRuns[0]?.id ?? "");
+        }
+      })
+      .catch((caughtError: unknown) => {
+        if (active) {
+          setError(
+            caughtError instanceof ApiError || caughtError instanceof Error
+              ? caughtError.message
+              : "The project could not be loaded.",
+          );
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setIsLoading(false);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [projectId, reloadCounter, session?.access_token, session?.user.id]);
+
+  if (isLoading) {
+    return (
+      <Card className="mx-auto max-w-2xl p-8 text-center">
+        <p className="text-sm text-slate-600" role="status">
+          Loading project and saved analyses…
+        </p>
+      </Card>
+    );
+  }
+
+  if (error || !project) {
+    return (
+      <Card className="mx-auto max-w-2xl p-6 sm:p-8">
+        <h1 className="text-xl font-semibold text-slate-950">
+          Project unavailable
+        </h1>
+        <p className="mt-3 text-sm leading-6 text-slate-600" role="alert">
+          {error ?? "The project could not be found."}
+        </p>
+        <ButtonLink className="mt-5" to="/">
+          Return to projects
+        </ButtonLink>
+        <Button
+          className="mt-5"
+          onClick={() => setReloadCounter((count) => count + 1)}
+          type="button"
+          variant="secondary"
+        >
+          Retry loading project
+        </Button>
+      </Card>
+    );
+  }
+
+  return (
+    <div className="mx-auto max-w-7xl">
+      <div className="mb-6 flex flex-col justify-between gap-4 border-b border-slate-200 pb-5 sm:flex-row sm:items-end">
+        <div className="min-w-0">
+          <div className="mb-2 flex items-center gap-2 text-sm text-slate-500">
+            <Link className="hover:text-slate-900" to="/">
+              Projects
+            </Link>
+            <Icon className="h-3.5 w-3.5" name="chevron-right" />
+            <span className="truncate">{project.title}</span>
+          </div>
+          <h1 className="break-words text-2xl font-semibold tracking-tight text-slate-950 sm:text-3xl">
+            {project.title}
+          </h1>
+          {project.description && (
+            <p className="mt-2 max-w-3xl whitespace-pre-wrap text-sm leading-6 text-slate-600">
+              {project.description}
+            </p>
+          )}
+        </div>
+        <Button
+          className="shrink-0"
+          onClick={() =>
+            navigate(`/new?projectId=${encodeURIComponent(project.id)}`)
+          }
+          type="button"
+        >
+          New analysis
+        </Button>
+      </div>
+
+      {runs.length > 0 && (
+        <div className="mb-6">
+          <label
+            className="mb-2 block text-sm font-semibold text-slate-800"
+            htmlFor="analysis-history"
+          >
+            Saved analysis
+          </label>
+          <select
+            className="block w-full max-w-xl rounded-lg border border-slate-300 bg-white px-3.5 py-3 text-sm text-slate-900 shadow-sm focus:border-sky-700 focus:outline-none focus:ring-4 focus:ring-sky-700/10"
+            id="analysis-history"
+            onChange={(event) => setSelectedRunId(event.currentTarget.value)}
+            value={selectedRun?.id ?? ""}
+          >
+            {runs.map((run) => (
+              <option key={run.id} value={run.id}>
+                {new Date(run.created_at).toLocaleString()} ·{" "}
+                {run.preset.replaceAll("_", " ")}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
+      {runs.length === 0 ? (
+        <WorkspaceEmptyState projectId={project.id} />
+      ) : (
+        <AnalysisWorkspace analysis={selectedRun?.result} />
+      )}
+    </div>
+  );
 }

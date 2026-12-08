@@ -2,9 +2,9 @@ import { NavLink } from "react-router-dom";
 import { Icon, type IconName } from "../ui/Icon";
 
 const navigation: { label: string; to: string; icon: IconName; end?: boolean }[] = [
-  { label: "Overview", to: "/", icon: "grid", end: true },
+  { label: "Projects", to: "/", icon: "folder", end: true },
   { label: "New brief", to: "/new", icon: "plus" },
-  { label: "Workspace", to: "/workspace", icon: "folder" },
+  { label: "Settings", to: "/settings", icon: "settings" },
 ];
 
 export function PrimaryNavigation() {

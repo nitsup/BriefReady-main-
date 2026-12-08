@@ -2,23 +2,30 @@ import type {
   AnalyzeRequest,
   AnalyzeResponse,
 } from "../types/analysis";
-import { ApiError, getApiUrl, throwApiError } from "./api";
+import { ApiError, authenticatedFetch, throwApiError } from "./api";
 import { readServerSentEvents } from "./sse";
 
 export async function streamAnalysis(
   request: AnalyzeRequest,
+  accessToken: string,
+  userId: string,
   onStatus: (status: string) => void,
   signal?: AbortSignal,
 ): Promise<AnalyzeResponse> {
-  const response = await fetch(getApiUrl("/api/analyze/stream"), {
-    method: "POST",
-    headers: {
-      Accept: "text/event-stream",
-      "Content-Type": "application/json",
+  const response = await authenticatedFetch(
+    "/api/analyze/stream",
+    accessToken,
+    userId,
+    {
+      method: "POST",
+      headers: {
+        Accept: "text/event-stream",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(request),
+      signal,
     },
-    body: JSON.stringify(request),
-    signal,
-  });
+  );
 
   if (!response.ok) {
     await throwApiError(response);
