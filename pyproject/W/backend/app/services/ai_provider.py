@@ -2,9 +2,12 @@
 
 from abc import ABC, abstractmethod
 import json
+from uuid import UUID
 
 from app.config import Settings, get_settings
+from app.schemas import ConversationDetail, ProjectRecord
 from app.services.ai_analysis import AIAnalysisDraft, ANALYSIS_INSTRUCTIONS
+from app.services.ai_discovery import AIDiscoveryTurn, DISCOVERY_INSTRUCTIONS
 
 
 class AIProviderError(RuntimeError):
@@ -28,18 +31,28 @@ class AIProviderTimeoutError(AIProviderError):
 
 
 class AIProvider(ABC):
-    """Interface for providers that can produce structured analysis payloads."""
+    """Interface for structured analysis and real conversational inference."""
 
     name: str
     configured: bool
 
     @abstractmethod
     async def analyze(self, original_text: str, preset: str) -> AIAnalysisDraft | None:
-        """Return a validated provider draft, or None for deterministic mode."""
+        """Return a validated provider draft, or None for deterministic analysis."""
+
+    @abstractmethod
+    async def continue_discovery(
+        self,
+        project: ProjectRecord,
+        conversation: ConversationDetail,
+        user_message_id: UUID,
+        user_content: str,
+    ) -> AIDiscoveryTurn:
+        """Generate one response using the project and persisted conversation context."""
 
 
 class MockAIProvider(AIProvider):
-    """Offline adapter; deterministic analysis is performed by the domain service."""
+    """Offline adapter for deterministic analysis, never a fake conversation."""
 
     name = "mock"
     configured = True
@@ -48,9 +61,21 @@ class MockAIProvider(AIProvider):
         """Use the deterministic local analyzer instead of a network service."""
         return None
 
+    async def continue_discovery(
+        self,
+        project: ProjectRecord,
+        conversation: ConversationDetail,
+        user_message_id: UUID,
+        user_content: str,
+    ) -> AIDiscoveryTurn:
+        """Reject conversational requests rather than fabricate an AI response."""
+        raise AIProviderError(
+            "Project conversations require a configured live AI provider."
+        )
+
 
 class AdaptionAIProvider(AIProvider):
-    """Generate and validate structured analysis using Adaption's Responses API."""
+    """Generate validated project analyses and discovery turns with Adaption."""
 
     name = "adaption"
 
@@ -67,6 +92,70 @@ class AdaptionAIProvider(AIProvider):
 
     async def analyze(self, original_text: str, preset: str) -> AIAnalysisDraft:
         """Generate one structured analysis and reject invalid provider output."""
+        output = await self._generate_json(
+            instructions=ANALYSIS_INSTRUCTIONS,
+            input_payload={"original_text": original_text, "preset": preset},
+            max_output_tokens=4_000,
+        )
+        try:
+            return AIAnalysisDraft.model_validate_json(output)
+        except (ValueError, TypeError) as exc:
+            raise AIProviderUpstreamError(
+                "The Adaption provider returned invalid structured analysis."
+            ) from exc
+
+    async def continue_discovery(
+        self,
+        project: ProjectRecord,
+        conversation: ConversationDetail,
+        user_message_id: UUID,
+        user_content: str,
+    ) -> AIDiscoveryTurn:
+        """Generate an adaptive reply and structured project-state update."""
+        messages = [
+            {
+                "id": str(message.id),
+                "role": message.role,
+                "content": message.content,
+            }
+            for message in conversation.messages[-40:]
+        ]
+        messages.append(
+            {
+                "id": str(user_message_id),
+                "role": "user",
+                "content": user_content,
+            }
+        )
+        output = await self._generate_json(
+            instructions=DISCOVERY_INSTRUCTIONS,
+            input_payload={
+                "project": {
+                    "title": project.title,
+                    "description": project.description,
+                },
+                "current_discovery_state": conversation.conversation.state.model_dump(
+                    mode="json"
+                ),
+                "conversation": messages,
+            },
+            max_output_tokens=5_000,
+        )
+        try:
+            return AIDiscoveryTurn.model_validate_json(output)
+        except (ValueError, TypeError) as exc:
+            raise AIProviderUpstreamError(
+                "The Adaption provider returned invalid discovery output."
+            ) from exc
+
+    async def _generate_json(
+        self,
+        *,
+        instructions: str,
+        input_payload: dict[str, object],
+        max_output_tokens: int,
+    ) -> str:
+        """Call the configured Responses API and return completed JSON text."""
         if not self._api_key:
             raise AIProviderError("ADAPTION_API_KEY is required for the adaption provider.")
         if not self._model:
@@ -89,12 +178,9 @@ class AdaptionAIProvider(AIProvider):
             ) as client:
                 response = await client.responses.create(
                     model=self._model,
-                    instructions=ANALYSIS_INSTRUCTIONS,
-                    input=json.dumps(
-                        {"original_text": original_text, "preset": preset},
-                        ensure_ascii=False,
-                    ),
-                    max_output_tokens=4_000,
+                    instructions=instructions,
+                    input=json.dumps(input_payload, ensure_ascii=False),
+                    max_output_tokens=max_output_tokens,
                     temperature=0,
                     store=False,
                 )
@@ -123,12 +209,7 @@ class AdaptionAIProvider(AIProvider):
             raise AIProviderUpstreamError(
                 "The Adaption provider returned an incomplete or empty response."
             )
-        try:
-            return AIAnalysisDraft.model_validate_json(response.output_text)
-        except (ValueError, TypeError) as exc:
-            raise AIProviderUpstreamError(
-                "The Adaption provider returned invalid structured analysis."
-            ) from exc
+        return response.output_text
 
 
 def get_ai_provider(settings: Settings | None = None) -> AIProvider:

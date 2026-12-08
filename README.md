@@ -2,7 +2,7 @@
 This is a project made for participating in hackathron and we will be able to show you what we have build
 # BriefReady Backend
 
-FastAPI backend for analyzing pasted client requests, generating a cautious project brief, and collecting/administering user feedback.
+FastAPI backend for authenticated project analysis, persistent discovery conversations, and user feedback.
 
 ## Local setup
 
@@ -22,10 +22,18 @@ Tests use the in-process FastAPI test client; they do not start a development se
 - `GET /health` reports service version, provider configuration, and database availability.
 - `POST /api/analyze` analyzes `{"original_text": "...", "preset": "website"}`. Presets: `website`, `mobile_app`, `ui_ux_design`, and `general`.
 - `POST /api/analyze/stream` accepts the same payload and emits Server-Sent Events: `status`, `result`, `done` (or `error`).
+- Authenticated project CRUD and saved analysis runs are scoped under `/api/projects`.
+- Authenticated project conversations support create/list/retrieve, rename/archive, message turns, and explicit suggestion decisions:
+  - `POST` / `GET /api/projects/{project_id}/conversations`
+  - `GET` / `PATCH /api/projects/{project_id}/conversations/{conversation_id}`
+  - `POST /api/projects/{project_id}/conversations/{conversation_id}/messages`
+  - `PATCH /api/projects/{project_id}/conversations/{conversation_id}/suggestions/{suggestion_id}`
 - `POST /api/feedback` accepts a name, valid email, feedback type, message, and optional context.
 - `GET /api/admin/feedback` and `PATCH /api/admin/feedback/{feedback_id}` require `X-Admin-Key`.
 
 The analysis keeps confirmed details grounded in explicit source fragments. Each confirmed/unclear quote is normalized and substring-verified against the original text; verified matches include half-open character offsets. Unverified items are excluded from confirmed brief/checklist content. Missing decisions are preset-aware and displayed as **To be confirmed**. Briefs and questions include email and WhatsApp/chat variants.
+
+Project conversations persist ordered messages and versioned discovery state in Supabase. User-stated facts require exact source quotes; assumptions and conflicts remain separate; AI suggestions stay pending until an explicit user decision. Each turn uses the configured live AI provider and is saved atomically with its state. Deterministic analysis mode does not fabricate conversation replies.
 
 ## Configuration
 
@@ -34,13 +42,19 @@ All settings are optional process environment variables:
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `DATABASE_URL` | unset | PostgreSQL connection string. Supports `postgres://`, `postgresql://`, and `postgresql+psycopg://`. |
+| `SUPABASE_URL` | unset | Existing Supabase project URL used for Auth verification and product persistence. |
+| `SUPABASE_ANON_KEY` | unset | Supabase public anon/publishable key; requests use the caller's verified JWT and RLS. |
+| `SUPABASE_JWT_AUDIENCE` | `authenticated` | Expected audience for Supabase Auth access tokens. |
 | `ADMIN_API_KEY` | `briefready-dev-admin` | Admin header secret; set a strong private value in production. |
-| `AI_PROVIDER` | `mock` | `mock` / `fallback` uses deterministic offline analysis; `adaption` selects the Adaption adapter. |
+| `AI_PROVIDER` | `mock` | `mock` / `fallback` uses deterministic offline analysis; `adaption` enables live analysis and conversation inference. |
 | `ADAPTION_API_KEY` | unset | Credential passed to the Adaption SDK. |
+| `ADAPTION_MODEL` | unset | Model available to the configured Adaption account. |
 | `CORS_ORIGINS` | unset | Comma-separated explicit frontend origins. `https://<project>.pages.dev` origins are also allowed. |
 | `MAX_REQUEST_CHARACTERS` | `20000` | Maximum analysis input length. |
 
 With no `DATABASE_URL`, feedback uses an in-memory repository (suitable for tests and development only). Set `DATABASE_URL` to Render PostgreSQL for durable production feedback. The feedback table is created idempotently on first database use.
+
+Project and conversation data use Supabase, not the feedback database. The new migration is `supabase/migrations/20261208205605_create_project_conversations.sql`; it is not applied automatically by the API. Apply it first to an isolated test Supabase project, verify the RLS policies and RPC functions with two authenticated test users, and only then consider the separately approved production migration process. Do not use a production project for migration tests.
 
 ## Render deployment
 
@@ -57,7 +71,7 @@ Set `DATABASE_URL` to the Render PostgreSQL internal URL and configure `ADMIN_AP
 - Pydantic v2 request/response models reject unknown fields and validate email, enums, lengths, and identifiers.
 - Quote verification is deterministic and includes source-index hints for highlighting.
 - The brief builder is deterministic, preset-aware, and applies the Zero-Assumption Rule rather than filling gaps with invented details.
-- `adaption` is installed and isolated behind `app/services/ai_provider.py`. The published Adaption Python SDK currently documents dataset-management/invention APIs, not a text-inference API. Accordingly, the adapter checks for a generation-capable client and raises an explicit `503` if one is unavailable; it never misuses dataset operations as text completion. The default mock/fallback provider requires no API key and runs the full workflow offline.
+- `adaption` is isolated behind `app/services/ai_provider.py`. When configured with a supported model, its Responses API performs real analysis and discovery inference; malformed or unavailable responses produce explicit errors. The default mock/fallback provider remains available for offline analysis tests, but conversational turns require a live provider.
 - Feedback storage is PostgreSQL-backed when configured and safely falls back to in-memory storage otherwise.
 
 # Backend edit1 shubh

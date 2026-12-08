@@ -3,7 +3,7 @@
 import json
 import logging
 from collections.abc import AsyncIterator
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -17,6 +17,13 @@ from app.schemas import (
     AnalysisRunRecord,
     AnalyzeRequest,
     AnalyzeResponse,
+    ConversationCreate,
+    ConversationDetail,
+    ConversationMessageCreate,
+    ConversationRecord,
+    ConversationSummary,
+    ConversationTurnResponse,
+    ConversationUpdate,
     ErrorResponse,
     FeedbackCreate,
     FeedbackRecord,
@@ -25,6 +32,7 @@ from app.schemas import (
     ProjectCreate,
     ProjectRecord,
     ProjectUpdate,
+    SuggestionDecisionRequest,
 )
 from app.services.ai_provider import (
     AIProviderError,
@@ -34,12 +42,15 @@ from app.services.ai_provider import (
     get_ai_provider,
 )
 from app.services.brief_builder import build_analysis, build_analysis_from_ai
+from app.services.discovery import build_discovery_update
 from app.storage import (
     MemoryFeedbackRepository,
     StorageUnavailable,
     create_feedback_repository,
 )
 from app.supabase_storage import (
+    ConversationConflict,
+    ConversationNotFound,
     SupabaseRepository,
     SupabaseTokenRejected,
     SupabaseUnavailable,
@@ -427,6 +438,254 @@ async def get_analysis_run(
     if record is None:
         raise HTTPException(status_code=404, detail="Analysis run not found.")
     return record
+
+
+@app.post(
+    "/api/projects/{project_id}/conversations",
+    response_model=ConversationRecord,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_conversation(
+    project_id: UUID,
+    payload: ConversationCreate,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> ConversationRecord:
+    """Create an empty conversation under a project owned by the caller."""
+    try:
+        project = await repository.get_project(user.access_token, project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        return await repository.create_conversation(
+            user.access_token,
+            project_id,
+            payload,
+        )
+    except (SupabaseUnavailable, SupabaseTokenRejected) as exc:
+        raise _supabase_http_error(exc) from exc
+
+
+@app.get(
+    "/api/projects/{project_id}/conversations",
+    response_model=list[ConversationSummary],
+)
+async def list_conversations(
+    project_id: UUID,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> list[ConversationSummary]:
+    """List conversations only when the project is visible to the caller."""
+    try:
+        project = await repository.get_project(user.access_token, project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        return await repository.list_conversations(user.access_token, project_id)
+    except (SupabaseUnavailable, SupabaseTokenRejected) as exc:
+        raise _supabase_http_error(exc) from exc
+
+
+@app.get(
+    "/api/projects/{project_id}/conversations/{conversation_id}",
+    response_model=ConversationDetail,
+)
+async def get_conversation(
+    project_id: UUID,
+    conversation_id: UUID,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> ConversationDetail:
+    """Restore a conversation, its ordered messages, and its current state."""
+    try:
+        project = await repository.get_project(user.access_token, project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        detail = await repository.get_conversation(
+            user.access_token,
+            project_id,
+            conversation_id,
+        )
+    except (SupabaseUnavailable, SupabaseTokenRejected) as exc:
+        raise _supabase_http_error(exc) from exc
+    if detail is None:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    return detail
+
+
+@app.patch(
+    "/api/projects/{project_id}/conversations/{conversation_id}",
+    response_model=ConversationRecord,
+)
+async def update_conversation(
+    project_id: UUID,
+    conversation_id: UUID,
+    payload: ConversationUpdate,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> ConversationRecord:
+    """Rename or archive an owned project conversation."""
+    try:
+        project = await repository.get_project(user.access_token, project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        record = await repository.update_conversation(
+            user.access_token,
+            project_id,
+            conversation_id,
+            payload,
+        )
+    except (SupabaseUnavailable, SupabaseTokenRejected) as exc:
+        raise _supabase_http_error(exc) from exc
+    if record is None:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    return record
+
+
+@app.post(
+    "/api/projects/{project_id}/conversations/{conversation_id}/messages",
+    response_model=ConversationTurnResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def submit_conversation_message(
+    project_id: UUID,
+    conversation_id: UUID,
+    payload: ConversationMessageCreate,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> ConversationTurnResponse:
+    """Run one real AI turn and atomically save both messages and its state."""
+    try:
+        project = await repository.get_project(user.access_token, project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        detail = await repository.get_conversation(
+            user.access_token,
+            project_id,
+            conversation_id,
+        )
+        if detail is None:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+
+        prior_user_message = next(
+            (
+                message
+                for message in detail.messages
+                if message.role == "user"
+                and message.client_request_id == payload.client_request_id
+            ),
+            None,
+        )
+        if prior_user_message is not None:
+            if prior_user_message.content != payload.content:
+                raise HTTPException(
+                    status_code=409,
+                    detail="This request ID was already used for a different message.",
+                )
+            prior_assistant_message = next(
+                (
+                    message
+                    for message in detail.messages
+                    if message.role == "assistant"
+                    and message.client_request_id == payload.client_request_id
+                ),
+                None,
+            )
+            if prior_assistant_message is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail="The saved conversation turn is incomplete.",
+                )
+            return ConversationTurnResponse(
+                conversation=detail.conversation,
+                user_message=prior_user_message,
+                assistant_message=prior_assistant_message,
+            )
+
+        if detail.conversation.status != "active":
+            raise HTTPException(
+                status_code=409,
+                detail="Archived conversations cannot receive new messages.",
+            )
+        if detail.conversation.version != payload.expected_version:
+            raise HTTPException(
+                status_code=409,
+                detail="The conversation changed. Reload and try again.",
+            )
+
+        user_message_id = uuid4()
+        draft = await get_ai_provider(settings).continue_discovery(
+            project,
+            detail,
+            user_message_id,
+            payload.content,
+        )
+        assistant_content, next_state = build_discovery_update(
+            detail.conversation.state,
+            draft,
+            detail.messages,
+            project,
+            user_message_id,
+            payload.content,
+            detail.conversation.version + 1,
+        )
+        conversation, user_message, assistant_message = (
+            await repository.append_conversation_turn(
+                user.access_token,
+                project_id,
+                conversation_id,
+                payload.client_request_id,
+                payload.expected_version,
+                user_message_id,
+                payload.content,
+                assistant_content,
+                next_state,
+            )
+        )
+        return ConversationTurnResponse(
+            conversation=conversation,
+            user_message=user_message,
+            assistant_message=assistant_message,
+        )
+    except (SupabaseUnavailable, SupabaseTokenRejected) as exc:
+        raise _supabase_http_error(exc) from exc
+    except ConversationNotFound as exc:
+        raise HTTPException(status_code=404, detail="Conversation not found.") from exc
+    except ConversationConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except AIProviderError as exc:
+        raise _analysis_http_error(exc) from exc
+
+
+@app.patch(
+    "/api/projects/{project_id}/conversations/{conversation_id}/suggestions/{suggestion_id}",
+    response_model=ConversationRecord,
+)
+async def decide_conversation_suggestion(
+    project_id: UUID,
+    conversation_id: UUID,
+    suggestion_id: UUID,
+    payload: SuggestionDecisionRequest,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> ConversationRecord:
+    """Persist an explicit approval or rejection of an AI proposal."""
+    try:
+        project = await repository.get_project(user.access_token, project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        return await repository.decide_conversation_suggestion(
+            user.access_token,
+            project_id,
+            conversation_id,
+            suggestion_id,
+            payload.status,
+            payload.expected_version,
+        )
+    except (SupabaseUnavailable, SupabaseTokenRejected) as exc:
+        raise _supabase_http_error(exc) from exc
+    except ConversationNotFound as exc:
+        raise HTTPException(status_code=404, detail="Suggestion not found.") from exc
+    except ConversationConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.post("/api/feedback", response_model=FeedbackRecord, status_code=201)
