@@ -20,6 +20,7 @@ import { MissingInformationPanel } from "./MissingInformationPanel";
 import { RequirementsPanel } from "./RequirementsPanel";
 import { SuggestionsPanel } from "./SuggestionsPanel";
 import { ProjectConversations } from "./ProjectConversations";
+import { projectTypeLabel } from "../../types/project";
 
 function WorkspaceEmptyState({ projectId = "" }: { projectId?: string }) {
   return (
@@ -247,6 +248,14 @@ export function WorkspacePage() {
           {project.description && (
             <p className="mt-2 max-w-3xl whitespace-pre-wrap text-sm leading-6 text-slate-600">
               {project.description}
+            </p>
+          )}
+          {project.project_type && (
+            <p className="mt-2 text-xs font-medium text-slate-500">
+              Project type:{" "}
+              {project.project_type === "other"
+                ? project.custom_project_type || projectTypeLabel("other")
+                : projectTypeLabel(project.project_type)}
             </p>
           )}
         </div>

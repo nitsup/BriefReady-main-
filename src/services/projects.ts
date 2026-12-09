@@ -1,6 +1,7 @@
 import type { AnalyzeResponse, AnalyzeRequest } from "../types/analysis";
 import { ApiError, authenticatedFetch, throwApiError } from "./api";
 import { isAnalyzeResponse } from "./analysis";
+import { isProjectType, type ProjectType } from "../types/project";
 
 export type ProjectStatus = "draft" | "active" | "completed" | "archived";
 
@@ -9,6 +10,8 @@ export interface Project {
   owner_id: string;
   title: string;
   description: string;
+  project_type: ProjectType | null;
+  custom_project_type: string | null;
   status: ProjectStatus;
   created_at: string;
   updated_at: string;
@@ -17,6 +20,8 @@ export interface Project {
 export interface ProjectCreate {
   title: string;
   description?: string;
+  project_type?: ProjectType | null;
+  custom_project_type?: string | null;
   status?: ProjectStatus;
 }
 
@@ -190,6 +195,9 @@ function isProject(value: unknown): value is Project {
     typeof value.owner_id === "string" &&
     typeof value.title === "string" &&
     typeof value.description === "string" &&
+    (value.project_type === null || isProjectType(value.project_type)) &&
+    (value.custom_project_type === null ||
+      typeof value.custom_project_type === "string") &&
     (value.status === "draft" ||
       value.status === "active" ||
       value.status === "completed" ||

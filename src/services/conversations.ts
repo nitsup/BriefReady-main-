@@ -1,4 +1,5 @@
 import { ApiError, authenticatedFetch, throwApiError } from "./api";
+import { isProjectType, type ProjectType } from "../types/project";
 
 export type ConversationStatus = "active" | "archived";
 export type ConversationRole = "user" | "assistant";
@@ -38,6 +39,52 @@ export interface DiscoverySuggestion {
   status: SuggestionStatus;
 }
 
+export interface DiscoveryUnderstanding {
+  primary_domain: string | null;
+  secondary_domains: { domain: string; rationale: string }[];
+  objective: string | null;
+  intended_users: string | null;
+  stage: string | null;
+  main_problem: string | null;
+  expected_outcome: string | null;
+  selected_type_fit: "aligned" | "conflict" | "uncertain" | null;
+  suggested_project_type: ProjectType | null;
+  suggested_custom_project_type: string | null;
+  confidence: number | null;
+}
+
+export interface DiscoveryFact {
+  category:
+    | "goal"
+    | "functional_requirements"
+    | "nonfunctional_requirements"
+    | "constraints"
+    | "resources"
+    | "skills"
+    | "budget"
+    | "timeline"
+    | "dependencies"
+    | "success_criteria"
+    | "risks"
+    | "domain_detail"
+    | "placeholders"
+    | "ai_directed_instructions";
+  classification:
+    | "confirmed"
+    | "inferred"
+    | "contradictory"
+    | "placeholder"
+    | "ignored";
+  status: DiscoveryFact["classification"];
+  detail: string;
+  evidence: DiscoveryEvidence[];
+}
+
+export type DiscoveryReadiness =
+  | "needs_discovery"
+  | "provisional_ready"
+  | "ready";
+
 export interface DiscoveryState {
   version: number;
   confirmed: ConfirmedInformation[];
@@ -45,6 +92,10 @@ export interface DiscoveryState {
   assumptions: DiscoveryAssumption[];
   conflicts: DiscoveryConflict[];
   suggestions: DiscoverySuggestion[];
+  understanding: DiscoveryUnderstanding | null;
+  facts: DiscoveryFact[];
+  readiness: DiscoveryReadiness;
+  next_question_priority: string | null;
 }
 
 export interface ConversationSummary {
@@ -171,6 +222,7 @@ export async function sendConversationMessage(
   projectId: string,
   conversationId: string,
   message: {
+    action: "message" | "skip_question";
     content: string;
     client_request_id: string;
     expected_version: number;
@@ -311,8 +363,97 @@ function isDiscoveryState(value: unknown): value is DiscoveryState {
     Array.isArray(value.conflicts) &&
     value.conflicts.every(isDiscoveryConflict) &&
     Array.isArray(value.suggestions) &&
-    value.suggestions.every(isDiscoverySuggestion)
+    value.suggestions.every(isDiscoverySuggestion) &&
+    (value.understanding === null || isDiscoveryUnderstanding(value.understanding)) &&
+    Array.isArray(value.facts) &&
+    value.facts.every(isDiscoveryFact) &&
+    (value.readiness === "needs_discovery" ||
+      value.readiness === "provisional_ready" ||
+      value.readiness === "ready") &&
+    (value.next_question_priority === null ||
+      typeof value.next_question_priority === "string")
   );
+}
+
+function isDiscoveryUnderstanding(value: unknown): value is DiscoveryUnderstanding {
+  return (
+    isRecord(value) &&
+    isNullableString(value.primary_domain) &&
+    Array.isArray(value.secondary_domains) &&
+    value.secondary_domains.every(
+      (domain) =>
+        isRecord(domain) &&
+        typeof domain.domain === "string" &&
+        typeof domain.rationale === "string",
+    ) &&
+    isNullableString(value.objective) &&
+    isNullableString(value.intended_users) &&
+    isNullableString(value.stage) &&
+    isNullableString(value.main_problem) &&
+    isNullableString(value.expected_outcome) &&
+    (value.selected_type_fit === null ||
+      value.selected_type_fit === "aligned" ||
+      value.selected_type_fit === "conflict" ||
+      value.selected_type_fit === "uncertain") &&
+    (value.suggested_project_type === null ||
+      isProjectType(value.suggested_project_type)) &&
+    isNullableString(value.suggested_custom_project_type) &&
+    (value.confidence === null ||
+      (typeof value.confidence === "number" &&
+        Number.isFinite(value.confidence) &&
+        value.confidence >= 0 &&
+        value.confidence <= 1))
+  );
+}
+
+function isDiscoveryFact(value: unknown): value is DiscoveryFact {
+  return (
+    isRecord(value) &&
+    isFactCategory(value.category) &&
+    isFactClassification(value.classification) &&
+    value.status === value.classification &&
+    typeof value.detail === "string" &&
+    Array.isArray(value.evidence) &&
+    value.evidence.every(isDiscoveryEvidence) &&
+    ((value.category === "ai_directed_instructions" &&
+      value.classification === "ignored") ||
+      value.category !== "ai_directed_instructions")
+  );
+}
+
+function isFactCategory(value: unknown): value is DiscoveryFact["category"] {
+  return (
+    value === "goal" ||
+    value === "functional_requirements" ||
+    value === "nonfunctional_requirements" ||
+    value === "constraints" ||
+    value === "resources" ||
+    value === "skills" ||
+    value === "budget" ||
+    value === "timeline" ||
+    value === "dependencies" ||
+    value === "success_criteria" ||
+    value === "risks" ||
+    value === "domain_detail" ||
+    value === "placeholders" ||
+    value === "ai_directed_instructions"
+  );
+}
+
+function isFactClassification(
+  value: unknown,
+): value is DiscoveryFact["classification"] {
+  return (
+    value === "confirmed" ||
+    value === "inferred" ||
+    value === "contradictory" ||
+    value === "placeholder" ||
+    value === "ignored"
+  );
+}
+
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
 }
 
 function isConfirmedInformation(value: unknown): value is ConfirmedInformation {

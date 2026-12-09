@@ -26,6 +26,10 @@ const state = {
   assumptions: [],
   conflicts: [],
   suggestions: [],
+  understanding: null,
+  facts: [],
+  readiness: "needs_discovery",
+  next_question_priority: "Who is the audience?",
 };
 const conversation = {
   id: "conversation-1",
@@ -152,6 +156,7 @@ describe("persistent project conversations API", () => {
         "project-1",
         "conversation-1",
         {
+          action: "message",
           content: "Who are the users?",
           client_request_id: "idempotency-key",
           expected_version: 1,
@@ -168,9 +173,37 @@ describe("persistent project conversations API", () => {
     );
     expect(init?.method).toBe("POST");
     expect(JSON.parse(String(init?.body))).toEqual({
+      action: "message",
       content: "Who are the users?",
       client_request_id: "idempotency-key",
       expected_version: 1,
     });
+  });
+
+  it("sends skip_question as an explicit action with no project-fact content", async () => {
+    vi.mocked(fetch).mockResolvedValue(
+      jsonResponse({ error: "http_error", detail: "No assistant configured." }, 503),
+    );
+    await expect(
+      sendConversationMessage(
+        "access-token",
+        "user-1",
+        "project-1",
+        "conversation-1",
+        {
+          action: "skip_question",
+          content: "Skip this question",
+          client_request_id: "skip-key",
+          expected_version: 1,
+        },
+      ),
+    ).rejects.toMatchObject({ status: 503 });
+    expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body))).toEqual({
+      action: "skip_question",
+      content: "Skip this question",
+      client_request_id: "skip-key",
+      expected_version: 1,
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 });

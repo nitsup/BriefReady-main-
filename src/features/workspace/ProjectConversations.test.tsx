@@ -23,6 +23,10 @@ vi.mock("../../services/conversations", () => ({
   updateConversation: vi.fn(),
 }));
 
+vi.mock("./ProjectPlans", () => ({
+  ProjectPlans: () => null,
+}));
+
 const state: Conversation["state"] = {
   version: 0,
   confirmed: [
@@ -58,6 +62,37 @@ const state: Conversation["state"] = {
       status: "pending",
     },
   ],
+  understanding: {
+    primary_domain: "Web publishing",
+    secondary_domains: [{ domain: "Portfolio", rationale: "Artist work display" }],
+    objective: "Help independent artists share their work",
+    intended_users: "Independent artists",
+    stage: "idea",
+    main_problem: "Work is hard to discover",
+    expected_outcome: "A portfolio website",
+    selected_type_fit: "uncertain",
+    suggested_project_type: "ui_ux_design",
+    suggested_custom_project_type: null,
+    confidence: 0.72,
+  },
+  facts: [
+    {
+      category: "domain_detail",
+      classification: "confirmed",
+      status: "confirmed",
+      detail: "Independent artists are the intended audience.",
+      evidence: [
+        {
+          source: "conversation_message",
+          message_id: "message-user-1",
+          project_id: null,
+          quote: "independent artists",
+        },
+      ],
+    },
+  ],
+  readiness: "provisional_ready",
+  next_question_priority: "high",
 };
 
 const conversation: Conversation = {
@@ -181,9 +216,15 @@ describe("ProjectConversations", () => {
     ).toBeGreaterThan(0);
     expect(screen.getByText("Stated by user")).toBeInTheDocument();
     expect(screen.getByText("The website may include a portfolio.")).toBeInTheDocument();
+    expect(screen.getByText("What Brief Ready understands")).toBeInTheDocument();
+    expect(screen.getByText("Help independent artists share their work")).toBeInTheDocument();
+    expect(screen.getByText(/Type-fit suggestion · not applied/)).toBeInTheDocument();
+    expect(screen.getByText("Independent artists are the intended audience.")).toBeInTheDocument();
+    expect(screen.getByText("Next question priority:")).toBeInTheDocument();
     expect(
       screen.getByText("Pending your approval — not confirmed"),
     ).toBeInTheDocument();
+    expect(decideSuggestion).not.toHaveBeenCalled();
     expect(
       screen.getByRole("link", { name: "“Build a website.”" }),
     ).toHaveAttribute("href", "#message-message-user-1");
@@ -193,6 +234,41 @@ describe("ProjectConversations", () => {
       "project-1",
       expect.any(AbortSignal),
     );
+  });
+
+  it("sends a skip action instead of a fabricated project fact", async () => {
+    const user = userEvent.setup();
+    vi.mocked(sendConversationMessage).mockResolvedValue(
+      turnFor({ ...conversation, version: 1, state: { ...state, version: 1 } }),
+    );
+    vi.spyOn(globalThis.crypto, "randomUUID").mockReturnValue(
+      "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    );
+    render(
+      <ProjectConversations
+        accessToken="user-token"
+        projectId="project-1"
+        userId="user-1"
+      />,
+    );
+    await screen.findAllByText("Build a website.");
+    await user.click(screen.getByRole("button", { name: "Skip this question" }));
+
+    await waitFor(() => {
+      expect(sendConversationMessage).toHaveBeenCalledWith(
+        "user-token",
+        "user-1",
+        "project-1",
+        "conversation-1",
+        {
+          action: "skip_question",
+          content: "Skip this question",
+          client_request_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+          expected_version: conversation.version,
+        },
+        expect.any(AbortSignal),
+      );
+    });
   });
 
   it("creates/switches conversations and persists a turn", { timeout: 15_000 }, async () => {
@@ -246,6 +322,7 @@ describe("ProjectConversations", () => {
         "project-1",
         "conversation-2",
         {
+          action: "message",
           content: "The audience is independent artists.",
           client_request_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
           expected_version: 0,

@@ -68,10 +68,19 @@ completed result rather than incremental generated text.
 Project discovery uses `POST /api/projects/{project_id}/conversations` and
 `GET /api/projects/{project_id}/conversations`, retrieves a selected conversation
 with `GET /api/projects/{project_id}/conversations/{conversation_id}`, and
-submits turns to its `/messages` route. Each message includes a client
+submits turns to its `/messages` route. Suggestions are explicitly approved or
+rejected through the conversation's `/suggestions/{suggestion_id}` route. Each message includes a client
 idempotency key and the expected discovery-state version. The backend persists
 user/assistant messages and state atomically; failed AI requests are reported
 and are not represented as saved replies.
+
+The project workspace supports 24 grouped project types, including a custom
+type. Discovery displays domain understanding, evidence-backed facts,
+uncertainties, and pending suggestions separately. Project plans are generated
+from the selected conversation with `POST /api/projects/{project_id}/plans`;
+`GET /api/projects/{project_id}/plans` restores plan history. Plans are clearly
+marked provisional or ready for review and remain separate from confirmed
+project facts.
 
 `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` configure Supabase Auth in the
 browser. The anon/publishable key is public by design; never use a service-role
@@ -118,8 +127,9 @@ persistent feedback storage.
 
 ## Current product scope
 
-- The analysis form accepts a description and the backend-supported project
-  preset (`website`, `mobile_app`, `ui_ux_design`, or `general`).
+- Project creation offers 24 project types and supports a custom type; the
+  existing analysis form retains its compatible preset (`website`,
+  `mobile_app`, `ui_ux_design`, or `general`).
 - Supabase Auth provides email/password registration and login, email
   verification, Google OAuth, password recovery, persistent session
   restoration, and logout.
@@ -134,10 +144,15 @@ persistent feedback storage.
 - Discovery state separates quote-backed user-stated facts, unresolved
   questions, assumptions, conflicts, and AI suggestions. Suggestions remain
   pending until the user explicitly approves or rejects them.
+- Discovery presents AI-understood domains and project goals, with inferred
+  details and suggested type corrections visibly distinguished from confirmed
+  facts.
+- Plans support domain-shaped sections, ordered milestones and tasks, explicit
+  provisional status, and immutable revisions tied to discovery versions.
 - The workspace displays confirmed source quotes, unclear wording, missing
   information, the draft brief, deliverables checklist, and client questions
   returned by the backend.
 - The frontend does not simulate persistence or fabricate analysis data.
-  Production use requires the backend conversation endpoints and the new
-  database migration to be deployed and configured separately. No production
-  backend or database changes are made by this frontend project.
+  Production use requires the backend conversation/plan endpoints and the
+  intelligence-engine migration to be deployed and configured separately. No
+  production backend or database changes are made by this frontend project.

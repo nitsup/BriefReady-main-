@@ -15,6 +15,8 @@ import {
   type ProjectStatus,
 } from "../../services/projects";
 import { ApiError } from "../../services/api";
+import { ProjectTypeField } from "./ProjectTypeField";
+import { projectTypeLabel, type ProjectType } from "../../types/project";
 
 type DialogMode = "create" | "edit" | "delete" | null;
 
@@ -45,6 +47,8 @@ export function DashboardPage() {
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [status, setStatus] = useState<ProjectStatus>("draft");
+  const [projectType, setProjectType] = useState<ProjectType | "">("");
+  const [customProjectType, setCustomProjectType] = useState("");
 
   useEffect(() => {
     const accessToken = session?.access_token;
@@ -85,6 +89,8 @@ export function DashboardPage() {
     setTitle("");
     setDescription("");
     setStatus("draft");
+    setProjectType("");
+    setCustomProjectType("");
     setError(null);
     setDialogMode("create");
   }
@@ -94,6 +100,8 @@ export function DashboardPage() {
     setTitle(project.title);
     setDescription(project.description);
     setStatus(project.status);
+    setProjectType(project.project_type ?? "");
+    setCustomProjectType(project.custom_project_type ?? "");
     setError(null);
     setDialogMode("edit");
   }
@@ -125,6 +133,9 @@ export function DashboardPage() {
         const project = await createProject(accessToken, userId, {
           title: title.trim(),
           description: description.trim(),
+          project_type: projectType || null,
+          custom_project_type:
+            projectType === "other" ? customProjectType.trim() : null,
           status,
         });
         setProjects((current) => [project, ...current]);
@@ -134,6 +145,9 @@ export function DashboardPage() {
         const project = await updateProject(accessToken, userId, selectedProject.id, {
           title: title.trim(),
           description: description.trim(),
+          project_type: projectType || null,
+          custom_project_type:
+            projectType === "other" ? customProjectType.trim() : null,
           status,
         });
         setProjects((current) =>
@@ -270,6 +284,13 @@ export function DashboardPage() {
                       <p className="mt-1 text-xs capitalize text-slate-500">
                         {project.status.replaceAll("_", " ")}
                       </p>
+                      {project.project_type && (
+                        <p className="mt-1 text-xs text-slate-600">
+                          {project.project_type === "other"
+                            ? project.custom_project_type || "Other / custom"
+                            : projectTypeLabel(project.project_type)}
+                        </p>
+                      )}
                     </div>
                     <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-medium capitalize text-slate-600">
                       {project.status}
@@ -381,6 +402,12 @@ export function DashboardPage() {
                 value={description}
               />
             </FormField>
+            <ProjectTypeField
+              customProjectType={customProjectType}
+              onCustomProjectTypeChange={setCustomProjectType}
+              onProjectTypeChange={setProjectType}
+              projectType={projectType}
+            />
             <FormField id="project-status" label="Status">
               <select
                 className={inputStyles}
@@ -407,7 +434,15 @@ export function DashboardPage() {
               >
                 Cancel
               </Button>
-              <Button disabled={isSaving || !title.trim()} type="submit">
+              <Button
+                disabled={
+                  isSaving ||
+                  !title.trim() ||
+                  !projectType ||
+                  (projectType === "other" && !customProjectType.trim())
+                }
+                type="submit"
+              >
                 {isSaving
                   ? "Saving…"
                   : dialogMode === "create"

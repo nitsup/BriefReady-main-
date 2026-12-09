@@ -17,6 +17,8 @@ const project = {
   owner_id: "user-1",
   title: "Website",
   description: "A project site",
+  project_type: "website_development",
+  custom_project_type: null,
   status: "draft",
   created_at: "2026-01-01T00:00:00Z",
   updated_at: "2026-01-01T00:00:00Z",
@@ -79,20 +81,28 @@ describe("persistent project API", () => {
     await createProject(accessToken, userId, {
       title: "Website",
       description: "A project site",
+      project_type: "other",
+      custom_project_type: "Community garden",
     });
     await updateProject(accessToken, userId, project.id, {
       title: "Updated website",
+      project_type: "other",
+      custom_project_type: "Neighborhood garden",
     });
 
     const createInit = vi.mocked(fetch).mock.calls[0][1];
     expect(JSON.parse(String(createInit?.body))).toEqual({
       title: "Website",
       description: "A project site",
+      project_type: "other",
+      custom_project_type: "Community garden",
     });
     const updateInit = vi.mocked(fetch).mock.calls[1][1];
     expect(updateInit?.method).toBe("PATCH");
     expect(JSON.parse(String(updateInit?.body))).toEqual({
       title: "Updated website",
+      project_type: "other",
+      custom_project_type: "Neighborhood garden",
     });
     for (const [, init] of vi.mocked(fetch).mock.calls) {
       expect(new Headers(init?.headers).get("Authorization")).toBe(

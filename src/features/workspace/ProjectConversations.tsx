@@ -22,6 +22,7 @@ import {
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
 import { inputStyles } from "../../components/ui/FormField";
+import { ProjectPlans } from "./ProjectPlans";
 
 interface ProjectConversationsProps {
   accessToken: string;
@@ -30,6 +31,7 @@ interface ProjectConversationsProps {
 }
 
 interface RetryRequest {
+  action: "message" | "skip_question";
   content: string;
   requestId: string;
 }
@@ -166,16 +168,22 @@ export function ProjectConversations({
     }
   }
 
-  async function handleSend(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const content = draft.trim();
+  async function handleSend(
+    content: string,
+    action: "message" | "skip_question",
+  ) {
     const conversation = detail?.conversation;
-    if (!content || !conversation || conversation.status !== "active" || isSending) {
+    if (
+      !content ||
+      !conversation ||
+      conversation.status !== "active" ||
+      isSending
+    ) {
       return;
     }
 
     const requestId =
-      retryRequest?.content === content
+      retryRequest?.content === content && retryRequest.action === action
         ? retryRequest.requestId
         : globalThis.crypto?.randomUUID?.();
     if (!requestId) {
@@ -187,7 +195,7 @@ export function ProjectConversations({
     sendControllerRef.current = controller;
     setIsSending(true);
     setActionError(null);
-    setRetryRequest({ content, requestId });
+    setRetryRequest({ action, content, requestId });
 
     try {
       const turn = await sendConversationMessage(
@@ -196,6 +204,7 @@ export function ProjectConversations({
         projectId,
         conversation.id,
         {
+          action,
           content,
           client_request_id: requestId,
           expected_version: conversation.version,
@@ -233,6 +242,11 @@ export function ProjectConversations({
         setIsSending(false);
       }
     }
+  }
+
+  async function handleSendForm(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    await handleSend(draft.trim(), "message");
   }
 
   async function handleRename(event: FormEvent<HTMLFormElement>) {
@@ -521,7 +535,7 @@ export function ProjectConversations({
                   This conversation is archived. Restore it to continue.
                 </p>
               ) : (
-                <form className="border-t border-slate-200 pt-4" onSubmit={(event) => void handleSend(event)}>
+                <form className="border-t border-slate-200 pt-4" onSubmit={(event) => void handleSendForm(event)}>
                   <label
                     className="mb-2 block text-sm font-semibold text-slate-800"
                     htmlFor="conversation-message"
@@ -539,20 +553,35 @@ export function ProjectConversations({
                   />
                   <div className="mt-3 flex flex-col items-start justify-between gap-2 sm:flex-row sm:items-center">
                     <p className="text-xs leading-5 text-slate-500">
-                      Replies require the configured AI provider. A failed
-                      request leaves your message available to retry.
+                      Skipping sends an explicit discovery action and does not
+                      add a project fact.
                     </p>
-                    <Button disabled={!canSend || !draft.trim()} type="submit">
-                      {isSending
-                        ? "Sending…"
-                        : retryRequest?.content === draft.trim()
+                    <div className="flex flex-wrap gap-2">
+                      {(activeConversation?.state.unresolved_questions.length ?? 0) > 0 && (
+                        <Button
+                          disabled={!canSend}
+                          onClick={() =>
+                            void handleSend("Skip this question", "skip_question")
+                          }
+                          type="button"
+                          variant="secondary"
+                        >
+                          Skip this question
+                        </Button>
+                      )}
+                      <Button disabled={!canSend || !draft.trim()} type="submit">
+                        {isSending
+                        ? "Submitting…"
+                        : retryRequest?.content === draft.trim() &&
+                            retryRequest.action === "message"
                           ? "Retry message"
                           : "Send message"}
-                    </Button>
+                      </Button>
+                    </div>
                   </div>
                   {isSending && (
                     <p className="mt-2 text-sm text-slate-600" role="status">
-                      Waiting for the AI response…
+                      Submitting your discovery action…
                     </p>
                   )}
                 </form>
@@ -570,6 +599,12 @@ export function ProjectConversations({
           state={detail?.conversation.state ?? null}
         />
       </div>
+      <ProjectPlans
+        accessToken={accessToken}
+        conversation={detail?.conversation ?? null}
+        projectId={projectId}
+        userId={userId}
+      />
     </section>
   );
 }
@@ -614,6 +649,59 @@ function DiscoveryStatePanel({
         </p>
       ) : (
         <div className="mt-4 space-y-3">
+          <div className="rounded-lg border border-sky-200 bg-sky-50/60 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-sm font-semibold text-slate-900">
+                Readiness: {formatLabel(state.readiness)}
+              </p>
+              <span className="text-xs text-slate-600">
+                {state.readiness === "ready"
+                  ? "Ready for review"
+                  : state.readiness === "provisional_ready"
+                    ? "Provisional only"
+                    : "More discovery needed"}
+              </span>
+            </div>
+            {state.next_question_priority && (
+              <p className="mt-2 text-sm leading-5 text-slate-700">
+                <span className="font-semibold">Next question priority: </span>
+                {state.next_question_priority}
+              </p>
+            )}
+          </div>
+
+          {state.understanding && (
+            <UnderstandingCard understanding={state.understanding} />
+          )}
+
+          {state.facts.length > 0 && (
+            <StateSection title="Typed facts and provenance" count={state.facts.length}>
+              <ul className="space-y-2">
+                {state.facts.map((fact, index) => (
+                  <li
+                    className="rounded-lg border border-slate-200 bg-white p-3"
+                    key={`${fact.category}-${index}`}
+                  >
+                    <p className="text-sm font-medium text-slate-900">
+                      {fact.detail}
+                    </p>
+                    <p className="mt-1 text-xs capitalize text-slate-600">
+                      {formatLabel(fact.category)} · {formatLabel(fact.classification)} ·{" "}
+                      {formatLabel(fact.status)}
+                    </p>
+                    {fact.evidence.map((evidence) => (
+                      <EvidenceQuote
+                        evidence={evidence}
+                        key={`${evidence.source}-${evidence.message_id ?? evidence.project_id}-${evidence.quote}`}
+                        tone="emerald"
+                      />
+                    ))}
+                  </li>
+                ))}
+              </ul>
+            </StateSection>
+          )}
+
           <StateSection title="Confirmed information" count={state.confirmed.length}>
             {state.confirmed.length === 0 ? (
               <EmptyState>No user-confirmed information yet.</EmptyState>
@@ -756,6 +844,95 @@ function DiscoveryStatePanel({
   );
 }
 
+function UnderstandingCard({
+  understanding,
+}: {
+  understanding: NonNullable<DiscoveryState["understanding"]>;
+}) {
+  const entries = [
+    ["Primary domain", understanding.primary_domain],
+    ["Objective", understanding.objective],
+    ["Intended users", understanding.intended_users],
+    ["Current stage", understanding.stage],
+    ["Main problem", understanding.main_problem],
+    ["Expected outcome", understanding.expected_outcome],
+  ].filter((entry): entry is [string, string] => Boolean(entry[1]));
+  const uncertain = [
+    ["Primary domain", understanding.primary_domain],
+    ["Objective", understanding.objective],
+    ["Intended users", understanding.intended_users],
+    ["Current stage", understanding.stage],
+    ["Main problem", understanding.main_problem],
+    ["Expected outcome", understanding.expected_outcome],
+  ]
+    .filter((entry) => !entry[1])
+    .map(([label]) => label);
+
+  return (
+    <StateSection
+      title="What Brief Ready understands"
+      count={entries.length + understanding.secondary_domains.length}
+    >
+      {entries.length === 0 && understanding.secondary_domains.length === 0 ? (
+        <EmptyState>Understanding has not been established yet.</EmptyState>
+      ) : (
+        <dl className="grid gap-3 sm:grid-cols-2">
+          {entries.map(([label, value]) => (
+            <div key={label}>
+              <dt className="text-xs font-semibold text-slate-500">{label}</dt>
+              <dd className="mt-1 text-sm leading-5 text-slate-800">{value}</dd>
+            </div>
+          ))}
+          {understanding.secondary_domains.map(({ domain, rationale }, index) => (
+            <div key={`${domain}-${index}`}>
+              <dt className="text-xs font-semibold text-slate-500">
+                Secondary domain
+              </dt>
+              <dd className="mt-1 text-sm leading-5 text-slate-800">
+                {domain} — {rationale}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      )}
+      {(understanding.suggested_project_type ||
+        understanding.suggested_custom_project_type ||
+        understanding.selected_type_fit) && (
+        <div className="mt-3 rounded-md border border-violet-200 bg-violet-50 p-3">
+          <p className="text-xs font-semibold uppercase tracking-wide text-violet-900">
+            Type-fit suggestion · not applied
+          </p>
+          <p className="mt-1 text-sm text-slate-800">
+            {understanding.suggested_project_type === "other"
+              ? understanding.suggested_custom_project_type || "Other / custom"
+              : understanding.suggested_project_type?.replaceAll("_", " ") ||
+                "No alternative type suggested"}
+            {understanding.selected_type_fit
+              ? ` · ${formatLabel(understanding.selected_type_fit)}`
+              : ""}
+          </p>
+          {understanding.confidence !== null && (
+            <p className="mt-1 text-xs text-slate-600">
+              Confidence: {Math.round(understanding.confidence * 100)}%
+            </p>
+          )}
+        </div>
+      )}
+      {understanding.selected_type_fit === "uncertain" && (
+        <p className="mt-2 text-xs text-amber-800">
+          Project type fit is uncertain; confirm or correct it during discovery.
+        </p>
+      )}
+      {uncertain.length > 0 && (
+        <p className="mt-3 text-xs leading-5 text-amber-800">
+          <span className="font-semibold">Not yet understood: </span>
+          {uncertain.join(", ")}.
+        </p>
+      )}
+    </StateSection>
+  );
+}
+
 function StateSection({
   title,
   count,
@@ -820,6 +997,10 @@ function EvidenceQuote({
 function formatTimestamp(value: string): string {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+}
+
+function formatLabel(value: string): string {
+  return value.replaceAll("_", " ");
 }
 
 function errorMessage(error: unknown, fallback: string): string {

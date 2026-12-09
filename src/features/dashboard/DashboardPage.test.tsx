@@ -32,6 +32,8 @@ const project: Project = {
   owner_id: "user-1",
   title: "Website",
   description: "A project site",
+  project_type: "website_development",
+  custom_project_type: null,
   status: "draft",
   created_at: "2026-01-01T00:00:00Z",
   updated_at: "2026-01-01T00:00:00Z",
@@ -94,6 +96,10 @@ describe("DashboardPage project persistence", () => {
     await user.click(screen.getByRole("button", { name: "Create project" }));
     await user.type(screen.getByLabelText(/Project name/), "Website");
     await user.type(screen.getByLabelText("Description"), "A project site");
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: /Project type/ }),
+      "website_development",
+    );
     await user.click(
       within(screen.getByRole("dialog")).getByRole("button", {
         name: "Create project",
@@ -105,6 +111,8 @@ describe("DashboardPage project persistence", () => {
     expect(createProject).toHaveBeenCalledWith("current-user-jwt", "user-1", {
       title: "Website",
       description: "A project site",
+      project_type: "website_development",
+      custom_project_type: null,
       status: "draft",
     });
 
@@ -120,6 +128,8 @@ describe("DashboardPage project persistence", () => {
     expect(updateProject).toHaveBeenCalledWith("current-user-jwt", "user-1", project.id, {
       title: "Updated website",
       description: project.description,
+      project_type: project.project_type,
+      custom_project_type: project.custom_project_type,
       status: project.status,
     });
 
@@ -132,7 +142,83 @@ describe("DashboardPage project persistence", () => {
     expect(await screen.findByRole("heading", { name: "Start with your first project" }))
       .toBeInTheDocument();
     expect(deleteProject).toHaveBeenCalledWith("current-user-jwt", "user-1", project.id);
+  }, 30_000);
+
+  it("requires a custom project type for Other and saves it without changing unrelated fields", async () => {
+    const user = userEvent.setup();
+    renderDashboard();
+    await screen.findByRole("heading", { name: "Start with your first project" });
+    await user.click(screen.getByRole("button", { name: "Create project" }));
+    await user.type(screen.getByLabelText(/Project name/), "Neighborhood garden");
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: /Project type/ }),
+      "other",
+    );
+
+    expect(screen.getByLabelText(/Custom project type/)).toBeRequired();
+    expect(
+      within(screen.getByRole("dialog")).getByRole("button", {
+        name: "Create project",
+      }),
+    ).toBeDisabled();
+    await user.type(screen.getByLabelText(/Custom project type/), "Community garden");
+    await user.click(
+      within(screen.getByRole("dialog")).getByRole("button", {
+        name: "Create project",
+      }),
+    );
+
+    await screen.findByRole("button", { name: "Return to dashboard" });
+    expect(createProject).toHaveBeenCalledWith(
+      "current-user-jwt",
+      "user-1",
+      expect.objectContaining({
+        project_type: "other",
+        custom_project_type: "Community garden",
+      }),
+    );
   }, 15_000);
+
+  it("loads and updates a custom project type when editing", async () => {
+    const user = userEvent.setup();
+    const customProject: Project = {
+      ...project,
+      title: "Community garden",
+      project_type: "other",
+      custom_project_type: "Community garden",
+    };
+    vi.mocked(listProjects).mockResolvedValueOnce([customProject]);
+    vi.mocked(updateProject).mockResolvedValue({
+      ...customProject,
+      custom_project_type: "Neighborhood garden",
+    });
+    renderDashboard();
+
+    await user.click(await screen.findByRole("button", { name: "Edit" }));
+    expect(screen.getByRole("combobox", { name: /Project type/ })).toHaveValue("other");
+    expect(screen.getByLabelText(/Custom project type/)).toHaveValue(
+      "Community garden",
+    );
+    await user.clear(screen.getByLabelText(/Custom project type/));
+    await user.type(
+      screen.getByLabelText(/Custom project type/),
+      "Neighborhood garden",
+    );
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+
+    expect(updateProject).toHaveBeenCalledWith(
+      "current-user-jwt",
+      "user-1",
+      customProject.id,
+      {
+        title: customProject.title,
+        description: customProject.description,
+        project_type: "other",
+        custom_project_type: "Neighborhood garden",
+        status: customProject.status,
+      },
+    );
+  }, 20_000);
 
   it("shows a real API failure instead of presenting empty storage as success", async () => {
     vi.mocked(listProjects).mockRejectedValue(
