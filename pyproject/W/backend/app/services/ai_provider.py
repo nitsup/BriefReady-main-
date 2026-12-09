@@ -8,6 +8,7 @@ from app.config import Settings, get_settings
 from app.schemas import ConversationDetail, ProjectRecord
 from app.services.ai_analysis import AIAnalysisDraft, ANALYSIS_INSTRUCTIONS
 from app.services.ai_discovery import AIDiscoveryTurn, DISCOVERY_INSTRUCTIONS
+from app.services.ai_plan import AIPlanDraft, PLAN_INSTRUCTIONS
 
 
 class AIProviderError(RuntimeError):
@@ -47,8 +48,18 @@ class AIProvider(ABC):
         conversation: ConversationDetail,
         user_message_id: UUID,
         user_content: str,
+        action: str = "respond",
     ) -> AIDiscoveryTurn:
         """Generate one response using the project and persisted conversation context."""
+
+    @abstractmethod
+    async def generate_plan(
+        self,
+        project: ProjectRecord,
+        conversation: ConversationDetail,
+        requested_format: str | None = None,
+    ) -> tuple[AIPlanDraft, dict[str, object]]:
+        """Generate a validated plan and provider metadata."""
 
 
 class MockAIProvider(AIProvider):
@@ -67,10 +78,21 @@ class MockAIProvider(AIProvider):
         conversation: ConversationDetail,
         user_message_id: UUID,
         user_content: str,
+        action: str = "respond",
     ) -> AIDiscoveryTurn:
         """Reject conversational requests rather than fabricate an AI response."""
         raise AIProviderError(
             "Project conversations require a configured live AI provider."
+        )
+
+    async def generate_plan(
+        self,
+        project: ProjectRecord,
+        conversation: ConversationDetail,
+        requested_format: str | None = None,
+    ) -> tuple[AIPlanDraft, dict[str, object]]:
+        raise AIProviderError(
+            "Project plans require a configured live AI provider."
         )
 
 
@@ -92,7 +114,7 @@ class AdaptionAIProvider(AIProvider):
 
     async def analyze(self, original_text: str, preset: str) -> AIAnalysisDraft:
         """Generate one structured analysis and reject invalid provider output."""
-        output = await self._generate_json(
+        output, _metadata = await self._generate_json(
             instructions=ANALYSIS_INSTRUCTIONS,
             input_payload={"original_text": original_text, "preset": preset},
             max_output_tokens=4_000,
@@ -110,6 +132,7 @@ class AdaptionAIProvider(AIProvider):
         conversation: ConversationDetail,
         user_message_id: UUID,
         user_content: str,
+        action: str = "respond",
     ) -> AIDiscoveryTurn:
         """Generate an adaptive reply and structured project-state update."""
         messages = [
@@ -127,13 +150,16 @@ class AdaptionAIProvider(AIProvider):
                 "content": user_content,
             }
         )
-        output = await self._generate_json(
+        output, metadata = await self._generate_json(
             instructions=DISCOVERY_INSTRUCTIONS,
             input_payload={
                 "project": {
                     "title": project.title,
                     "description": project.description,
+                    "project_type": project.project_type,
+                    "custom_project_type": project.custom_project_type,
                 },
+                "action": action,
                 "current_discovery_state": conversation.conversation.state.model_dump(
                     mode="json"
                 ),
@@ -142,10 +168,45 @@ class AdaptionAIProvider(AIProvider):
             max_output_tokens=5_000,
         )
         try:
-            return AIDiscoveryTurn.model_validate_json(output)
+            draft = AIDiscoveryTurn.model_validate_json(output)
+            draft.provider_metadata = metadata  # type: ignore[attr-defined]
+            return draft
         except (ValueError, TypeError) as exc:
             raise AIProviderUpstreamError(
                 "The Adaption provider returned invalid discovery output."
+            ) from exc
+
+    async def generate_plan(
+        self,
+        project: ProjectRecord,
+        conversation: ConversationDetail,
+        requested_format: str | None = None,
+    ) -> tuple[AIPlanDraft, dict[str, object]]:
+        messages = [
+            {"id": str(message.id), "role": message.role, "content": message.content}
+            for message in conversation.messages[-60:]
+        ]
+        output, metadata = await self._generate_json(
+            instructions=PLAN_INSTRUCTIONS,
+            input_payload={
+                "project": {
+                    "title": project.title,
+                    "description": project.description,
+                    "project_type": project.project_type,
+                    "custom_project_type": project.custom_project_type,
+                },
+                "conversation": messages,
+                "discovery_state": conversation.conversation.state.model_dump(mode="json"),
+                "conversation_version": conversation.conversation.version,
+                "requested_format": requested_format,
+            },
+            max_output_tokens=8_000,
+        )
+        try:
+            return AIPlanDraft.model_validate_json(output), metadata
+        except (ValueError, TypeError) as exc:
+            raise AIProviderUpstreamError(
+                "The Adaption provider returned invalid plan output."
             ) from exc
 
     async def _generate_json(
@@ -154,7 +215,7 @@ class AdaptionAIProvider(AIProvider):
         instructions: str,
         input_payload: dict[str, object],
         max_output_tokens: int,
-    ) -> str:
+    ) -> tuple[str, dict[str, object]]:
         """Call the configured Responses API and return completed JSON text."""
         if not self._api_key:
             raise AIProviderError("ADAPTION_API_KEY is required for the adaption provider.")
@@ -209,7 +270,31 @@ class AdaptionAIProvider(AIProvider):
             raise AIProviderUpstreamError(
                 "The Adaption provider returned an incomplete or empty response."
             )
-        return response.output_text
+        def _get(obj: object, name: str, default: object = None) -> object:
+            if isinstance(obj, dict):
+                return obj.get(name, default)
+            return getattr(obj, name, default)
+
+        usage = _get(response, "usage")
+        usage_data: dict[str, object] = {}
+        if usage is not None:
+            for source_name, key in (
+                ("input_tokens", "input_tokens"),
+                ("output_tokens", "output_tokens"),
+                ("total_tokens", "total_tokens"),
+            ):
+                value = _get(usage, source_name)
+                if isinstance(value, int):
+                    usage_data[key] = value
+
+        metadata: dict[str, object] = {
+            "provider": "adaption",
+            "model": _get(response, "model", self._model),
+            "request_id": _get(response, "id"),
+        }
+        if usage_data:
+            metadata["usage"] = usage_data
+        return response.output_text, metadata
 
 
 def get_ai_provider(settings: Settings | None = None) -> AIProvider:

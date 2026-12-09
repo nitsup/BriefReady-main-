@@ -11,6 +11,9 @@ from app.schemas import (
     DiscoveryState,
     DiscoverySuggestion,
     ProjectRecord,
+    ProjectUnderstanding,
+    SecondaryDomain,
+    BoundedProjectFact,
 )
 from app.services.ai_discovery import AIDiscoveryTurn
 from app.services.ai_provider import AIProviderUpstreamError
@@ -147,6 +150,68 @@ def build_discovery_update(
     if not assistant_content:
         raise AIProviderUpstreamError("The AI provider returned an empty reply.")
 
+    ai_understanding = draft.understanding
+    understanding_updates = {
+        name: getattr(ai_understanding, name)
+        for name in (
+            "primary_domain",
+            "objective",
+            "intended_users",
+            "stage",
+            "main_problem",
+            "expected_outcome",
+            "selected_type_fit",
+            "suggested_project_type",
+            "suggested_custom_project_type",
+        )
+        if getattr(ai_understanding, name) is not None
+    }
+    if ai_understanding.secondary_domains:
+        understanding_updates["secondary_domains"] = [
+            SecondaryDomain.model_validate(item.model_dump())
+            for item in ai_understanding.secondary_domains
+        ]
+    if ai_understanding.confidence > 0:
+        understanding_updates["confidence"] = ai_understanding.confidence
+    understanding = (
+        ProjectUnderstanding.model_validate(
+            {
+                **current.understanding.model_dump(),
+                **understanding_updates,
+            }
+        )
+        if current.understanding is not None
+        else ProjectUnderstanding.model_validate(understanding_updates)
+        if understanding_updates
+        else None
+    )
+
+    facts = list(current.facts)
+    fact_keys = {(item.category, item.detail.casefold()) for item in facts}
+    for item in draft.facts:
+        evidence = []
+        for quote in item.evidence_quotes:
+            try:
+                evidence.append(evidence_for(quote))
+            except AIProviderUpstreamError:
+                continue
+        if item.classification in {
+            "confirmed", "contradictory", "placeholder", "ignored"
+        } and not evidence:
+            continue
+        if (item.category, item.detail.casefold()) in fact_keys:
+            continue
+        try:
+            facts.append(BoundedProjectFact(
+                category=item.category,
+                classification=item.classification,
+                detail=item.detail,
+                evidence=evidence,
+            ))
+            fact_keys.add((item.category, item.detail.casefold()))
+        except (ValueError, TypeError):
+            continue
+
     return assistant_content, DiscoveryState(
         version=next_version,
         confirmed=confirmed,
@@ -154,4 +219,8 @@ def build_discovery_update(
         assumptions=assumptions,
         conflicts=conflicts,
         suggestions=suggestions,
+        understanding=understanding,
+        facts=facts,
+        readiness=draft.readiness,
+        next_question_priority=draft.next_question_priority,
     )

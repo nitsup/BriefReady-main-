@@ -8,6 +8,16 @@ from pydantic import BaseModel, ConfigDict, EmailStr, Field, StrictStr, model_va
 
 
 Preset = Literal["website", "mobile_app", "ui_ux_design", "general"]
+ProjectType = Literal[
+    "software_development", "website_development", "mobile_applications",
+    "ai_ml", "data_science", "game_development", "automation_robotics",
+    "hardware_engineering", "scientific_research", "academic_study",
+    "business_startup", "marketing", "content_creation", "graphic_design",
+    "ui_ux_design", "product_development", "event_planning",
+    "career_development", "personal_goals", "education_teaching",
+    "finance_budget_planning", "community_projects", "writing_publishing",
+    "other",
+]
 FeedbackType = Literal["issue", "feature_request", "general"]
 FeedbackStatus = Literal["new", "reviewed", "planned", "resolved"]
 ProjectStatus = Literal["draft", "active", "completed", "archived"]
@@ -131,6 +141,17 @@ class ProjectCreate(StrictModel):
     title: StrictStr = Field(min_length=1, max_length=200)
     description: StrictStr = Field(default="", max_length=10_000)
     status: ProjectStatus = "draft"
+    project_type: ProjectType = "other"
+    custom_project_type: StrictStr | None = Field(default=None, max_length=120)
+
+    @model_validator(mode="after")
+    def validate_custom_project_type(self) -> "ProjectCreate":
+        if self.project_type == "other":
+            if self.custom_project_type is not None and not self.custom_project_type.strip():
+                raise ValueError("custom_project_type cannot be blank.")
+        elif self.custom_project_type is not None:
+            raise ValueError("custom_project_type is only allowed for project_type='other'.")
+        return self
 
 
 class ProjectUpdate(StrictModel):
@@ -139,13 +160,31 @@ class ProjectUpdate(StrictModel):
     title: StrictStr | None = Field(default=None, min_length=1, max_length=200)
     description: StrictStr | None = Field(default=None, max_length=10_000)
     status: ProjectStatus | None = None
+    project_type: ProjectType | None = None
+    custom_project_type: StrictStr | None = Field(default=None, max_length=120)
 
     @model_validator(mode="after")
     def require_mutable_fields(self) -> "ProjectUpdate":
         if not self.model_fields_set:
             raise ValueError("At least one project field must be provided.")
-        if any(getattr(self, name) is None for name in self.model_fields_set):
+        if any(
+            getattr(self, name) is None
+            for name in self.model_fields_set
+            if name != "custom_project_type"
+        ):
             raise ValueError("Project fields cannot be null.")
+        if "project_type" in self.model_fields_set and self.project_type != "other":
+            if "custom_project_type" in self.model_fields_set and self.custom_project_type is not None:
+                raise ValueError("custom_project_type is only allowed for project_type='other'.")
+        if "project_type" in self.model_fields_set and self.project_type == "other":
+            if self.custom_project_type is not None and not self.custom_project_type.strip():
+                raise ValueError("custom_project_type cannot be blank.")
+        if (
+            "project_type" in self.model_fields_set
+            and self.project_type != "other"
+            and "custom_project_type" not in self.model_fields_set
+        ):
+            self.custom_project_type = None
         return self
 
 
@@ -157,6 +196,8 @@ class ProjectRecord(StrictModel):
     title: StrictStr
     description: StrictStr
     status: ProjectStatus
+    project_type: ProjectType = "other"
+    custom_project_type: StrictStr | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -241,6 +282,60 @@ class DiscoverySuggestion(StrictModel):
     status: SuggestionStatus = "pending"
 
 
+FactCategory = Literal[
+    "goal", "functional_requirements", "nonfunctional_requirements",
+    "constraints", "resources", "skills", "budget", "timeline",
+    "dependencies", "success_criteria", "risks", "domain_detail",
+    "placeholders", "ai_directed_instructions",
+]
+FactClassification = Literal[
+    "confirmed", "inferred", "contradictory", "placeholder", "ignored"
+]
+
+
+class SecondaryDomain(StrictModel):
+    domain: StrictStr = Field(min_length=1, max_length=120)
+    rationale: StrictStr = Field(min_length=1, max_length=1_000)
+
+
+class ProjectUnderstanding(StrictModel):
+    primary_domain: StrictStr | None = Field(default=None, min_length=1, max_length=120)
+    secondary_domains: list[SecondaryDomain] = Field(default_factory=list, max_length=20)
+    objective: StrictStr | None = Field(default=None, max_length=2_000)
+    intended_users: StrictStr | None = Field(default=None, max_length=1_000)
+    stage: StrictStr | None = Field(default=None, max_length=500)
+    main_problem: StrictStr | None = Field(default=None, max_length=2_000)
+    expected_outcome: StrictStr | None = Field(default=None, max_length=2_000)
+    selected_type_fit: Literal["aligned", "conflict", "uncertain"] | None = None
+    suggested_project_type: ProjectType | None = None
+    suggested_custom_project_type: StrictStr | None = Field(default=None, max_length=120)
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+
+
+class BoundedProjectFact(StrictModel):
+    category: FactCategory
+    classification: FactClassification
+    status: FactClassification | None = None
+    detail: StrictStr = Field(min_length=1, max_length=1_000)
+    evidence: list[DiscoveryEvidence] = Field(default_factory=list, max_length=20)
+
+    @model_validator(mode="after")
+    def evidence_required_except_inference(self) -> "BoundedProjectFact":
+        if self.classification in {
+            "confirmed", "contradictory", "placeholder", "ignored"
+        } and not self.evidence:
+            raise ValueError("This project fact classification requires evidence.")
+        if self.classification == "ignored" and self.category != "ai_directed_instructions":
+            raise ValueError("Only AI-directed instructions may be classified as ignored.")
+        if self.category == "ai_directed_instructions" and self.classification != "ignored":
+            raise ValueError("AI-directed instructions must remain ignored.")
+        if self.status is None:
+            self.status = self.classification
+        elif self.status != self.classification:
+            raise ValueError("Project fact status must match its classification.")
+        return self
+
+
 class DiscoveryState(StrictModel):
     """Current project discovery state and its optimistic concurrency version."""
 
@@ -250,6 +345,10 @@ class DiscoveryState(StrictModel):
     assumptions: list[DiscoveryAssumption] = Field(default_factory=list, max_length=200)
     conflicts: list[DiscoveryConflict] = Field(default_factory=list, max_length=100)
     suggestions: list[DiscoverySuggestion] = Field(default_factory=list, max_length=200)
+    understanding: ProjectUnderstanding | None = None
+    facts: list[BoundedProjectFact] = Field(default_factory=list, max_length=500)
+    readiness: Literal["needs_discovery", "provisional_ready", "ready"] = "needs_discovery"
+    next_question_priority: Literal["critical", "high", "medium", "low"] | None = None
 
 
 class ConversationCreate(StrictModel):
@@ -279,6 +378,7 @@ class ConversationMessageCreate(StrictModel):
     content: StrictStr = Field(min_length=1, max_length=10_000)
     client_request_id: UUID
     expected_version: int = Field(ge=0)
+    action: Literal["message", "skip_question"] = "message"
 
 
 class SuggestionDecisionRequest(StrictModel):
@@ -323,6 +423,10 @@ class ConversationMessage(StrictModel):
     client_request_id: UUID
     state_version: int = Field(ge=1)
     created_at: datetime
+    provider: StrictStr | None = None
+    provider_model: StrictStr | None = None
+    provider_request_id: StrictStr | None = None
+    provider_metadata: dict[str, object] | None = None
 
 
 class ConversationDetail(StrictModel):
@@ -338,6 +442,122 @@ class ConversationTurnResponse(StrictModel):
     conversation: ConversationRecord
     user_message: ConversationMessage
     assistant_message: ConversationMessage
+
+
+class PlanCreate(StrictModel):
+    conversation_id: UUID
+    expected_conversation_version: int = Field(ge=0)
+    client_request_id: UUID
+    allow_provisional: bool = False
+    requested_format: StrictStr | None = Field(default=None, max_length=120)
+
+
+class PlanTask(StrictModel):
+    id: UUID
+    milestone_id: UUID
+    position: int = Field(ge=1)
+    title: StrictStr = Field(min_length=1, max_length=500)
+    description: StrictStr = Field(min_length=1, max_length=2_000)
+    acceptance_criteria: list[StrictStr] = Field(min_length=1, max_length=50)
+    effort: StrictStr | None = Field(
+        default=None, max_length=500, serialization_alias="estimate"
+    )
+    evidence_quotes: list[StrictStr] = Field(default_factory=list, max_length=20)
+
+
+class PlanMilestone(StrictModel):
+    id: UUID
+    position: int = Field(ge=1)
+    title: StrictStr = Field(min_length=1, max_length=500)
+    description: StrictStr = Field(min_length=1, max_length=2_000)
+    acceptance_criteria: list[StrictStr] = Field(default_factory=list, max_length=50)
+    tasks: list[PlanTask] = Field(default_factory=list, max_length=500)
+
+
+class PlanSection(StrictModel):
+    key: StrictStr = Field(min_length=1, max_length=120)
+    title: StrictStr = Field(min_length=1, max_length=200)
+    content: StrictStr = Field(min_length=1, max_length=10_000)
+
+
+class PlanElement(StrictModel):
+    title: StrictStr = Field(min_length=1, max_length=200)
+    detail: StrictStr = Field(min_length=1, max_length=5_000)
+
+
+class PlanRecord(StrictModel):
+    id: UUID
+    project_id: UUID
+    conversation_id: UUID
+    revision: int = Field(ge=1)
+    client_request_id: UUID
+    status: Literal["provisional", "ready_for_review"]
+    domain: StrictStr = Field(min_length=1, max_length=120)
+    output_format: StrictStr = Field(
+        min_length=1, max_length=120, serialization_alias="format"
+    )
+    title: StrictStr = Field(min_length=1, max_length=200)
+    objective: StrictStr = Field(min_length=1, max_length=2_000)
+    recommendation: StrictStr = Field(min_length=1, max_length=5_000)
+    rationale: StrictStr = Field(min_length=1, max_length=5_000)
+    relevant_alternatives: list[StrictStr] = Field(default_factory=list, max_length=30)
+    resources: list[StrictStr] = Field(default_factory=list, max_length=30)
+    tradeoffs: list[StrictStr] = Field(default_factory=list, max_length=30)
+    risks: list[StrictStr] = Field(default_factory=list, max_length=30)
+    dependencies: list[StrictStr] = Field(default_factory=list, max_length=30)
+    assumptions: list[StrictStr] = Field(default_factory=list, max_length=30)
+    success_criteria: list[StrictStr] = Field(default_factory=list, max_length=50)
+    dynamic_sections: list[PlanSection] = Field(
+        default_factory=list, max_length=30, serialization_alias="sections"
+    )
+    elements: list[PlanElement] = Field(default_factory=list, max_length=210)
+    milestones: list[PlanMilestone] = Field(default_factory=list, max_length=100)
+    tasks: list[PlanTask] = Field(default_factory=list, max_length=500)
+    conversation_version: int = Field(ge=0)
+    provider: StrictStr | None = None
+    provider_model: StrictStr | None = None
+    provider_request_id: StrictStr | None = None
+    provider_metadata: dict[str, object] | None = None
+    created_at: datetime
+
+    @model_validator(mode="before")
+    @classmethod
+    def build_plan_elements(cls, value: object) -> object:
+        if not isinstance(value, dict) or "elements" in value:
+            return value
+        categories = (
+            ("Alternative", "relevant_alternatives"),
+            ("Resource", "resources"),
+            ("Trade-off", "tradeoffs"),
+            ("Risk", "risks"),
+            ("Dependency", "dependencies"),
+            ("Assumption", "assumptions"),
+            ("Success criterion", "success_criteria"),
+        )
+        elements = [
+            {"title": title, "detail": detail}
+            for title, field_name in categories
+            for detail in value.get(field_name, [])
+        ]
+        return {**value, "elements": elements}
+
+    @model_validator(mode="after")
+    def nest_plan_tasks(self) -> "PlanRecord":
+        tasks_by_milestone: dict[UUID, list[PlanTask]] = {}
+        for task in self.tasks:
+            tasks_by_milestone.setdefault(task.milestone_id, []).append(task)
+        self.milestones = [
+            milestone.model_copy(
+                update={
+                    "tasks": sorted(
+                        tasks_by_milestone.get(milestone.id, []),
+                        key=lambda task: task.position,
+                    )
+                }
+            )
+            for milestone in self.milestones
+        ]
+        return self
 
 
 class ErrorResponse(StrictModel):

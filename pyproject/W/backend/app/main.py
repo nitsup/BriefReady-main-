@@ -2,6 +2,7 @@
 
 import json
 import logging
+from datetime import datetime, timezone
 from collections.abc import AsyncIterator
 from uuid import UUID, uuid4
 
@@ -32,6 +33,11 @@ from app.schemas import (
     ProjectCreate,
     ProjectRecord,
     ProjectUpdate,
+    PlanCreate,
+    PlanRecord,
+    PlanMilestone,
+    PlanTask,
+    PlanSection,
     SuggestionDecisionRequest,
 )
 from app.services.ai_provider import (
@@ -54,6 +60,8 @@ from app.supabase_storage import (
     SupabaseRepository,
     SupabaseTokenRejected,
     SupabaseUnavailable,
+    PlanConflict,
+    PlanNotFound,
 )
 
 logger = logging.getLogger("briefready")
@@ -612,12 +620,22 @@ async def submit_conversation_message(
             )
 
         user_message_id = uuid4()
-        draft = await get_ai_provider(settings).continue_discovery(
-            project,
-            detail,
-            user_message_id,
-            payload.content,
-        )
+        provider = get_ai_provider(settings)
+        if payload.action == "skip_question":
+            draft = await provider.continue_discovery(
+                project,
+                detail,
+                user_message_id,
+                payload.content,
+                "skip_question",
+            )
+        else:
+            draft = await provider.continue_discovery(
+                project,
+                detail,
+                user_message_id,
+                payload.content,
+            )
         assistant_content, next_state = build_discovery_update(
             detail.conversation.state,
             draft,
@@ -640,6 +658,18 @@ async def submit_conversation_message(
                 next_state,
             )
         )
+        metadata = getattr(draft, "provider_metadata", None)
+        if metadata:
+            metadata_updater = getattr(
+                repository, "update_conversation_message_provider_metadata", None
+            )
+            if metadata_updater is not None:
+                assistant_message = await metadata_updater(
+                    user.access_token,
+                    conversation.id,
+                    assistant_message.id,
+                    metadata,
+                )
         return ConversationTurnResponse(
             conversation=conversation,
             user_message=user_message,
@@ -686,6 +716,169 @@ async def decide_conversation_suggestion(
         raise HTTPException(status_code=404, detail="Suggestion not found.") from exc
     except ConversationConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post(
+    "/api/projects/{project_id}/plans",
+    response_model=PlanRecord,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_plan(
+    project_id: UUID,
+    payload: PlanCreate,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> PlanRecord:
+    """Create or idempotently return a plan revision from the latest conversation context."""
+    try:
+        project = await repository.get_project(user.access_token, project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        detail = await repository.get_conversation(
+            user.access_token, project_id, payload.conversation_id
+        )
+        if detail is None:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+        prior = await repository.get_plan_by_request_id(
+            user.access_token, project_id, payload.conversation_id,
+            payload.client_request_id,
+        )
+        if prior is not None:
+            if prior.conversation_version != payload.expected_conversation_version:
+                raise HTTPException(status_code=409, detail="The plan request context differs.")
+            return prior
+
+        if detail.conversation.version != payload.expected_conversation_version:
+            raise HTTPException(status_code=409, detail="The conversation context changed. Reload and try again.")
+
+        if (
+            detail.conversation.state.readiness != "ready"
+            and not payload.allow_provisional
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Discovery is incomplete. Explicitly request a provisional plan to continue.",
+            )
+
+        provider = get_ai_provider(settings)
+        draft, metadata = await provider.generate_plan(
+            project, detail, payload.requested_format
+        )
+        if draft.status == "provisional" and not payload.allow_provisional:
+            raise HTTPException(
+                status_code=422,
+                detail="A provisional plan was generated but allow_provisional is false.",
+            )
+
+        if detail.conversation.state.readiness != "ready":
+            draft.status = "provisional"
+
+        milestones = [
+            PlanMilestone(
+                id=uuid4(),
+                position=index,
+                title=item.title,
+                description=item.description,
+                acceptance_criteria=item.acceptance_criteria,
+            )
+            for index, item in enumerate(draft.milestones, start=1)
+        ]
+        tasks = []
+        for index, item in enumerate(draft.tasks, start=1):
+            if item.milestone_position > len(milestones):
+                raise HTTPException(
+                    status_code=502,
+                    detail="The AI provider returned a task for an unknown milestone.",
+                )
+            milestone = milestones[item.milestone_position - 1]
+            tasks.append(PlanTask(
+                id=uuid4(),
+                milestone_id=milestone.id,
+                position=index,
+                title=item.title,
+                description=item.description,
+                acceptance_criteria=item.acceptance_criteria,
+                effort=item.effort,
+                evidence_quotes=item.evidence_quotes,
+            ))
+        plan = PlanRecord(
+            id=uuid4(),
+            project_id=project_id,
+            conversation_id=payload.conversation_id,
+            revision=1,
+            client_request_id=payload.client_request_id,
+            status=draft.status,
+            domain=draft.domain,
+            output_format=draft.output_format,
+            title=draft.title,
+            objective=draft.objective,
+            recommendation=draft.recommendation,
+            rationale=draft.rationale,
+            relevant_alternatives=draft.relevant_alternatives,
+            resources=draft.resources,
+            tradeoffs=draft.tradeoffs,
+            risks=draft.risks,
+            dependencies=draft.dependencies,
+            assumptions=draft.assumptions,
+            success_criteria=draft.success_criteria,
+            dynamic_sections=[
+                PlanSection(key=item.key, title=item.title, content=item.content)
+                for item in draft.dynamic_sections
+            ],
+            milestones=milestones,
+            tasks=tasks,
+            conversation_version=detail.conversation.version,
+            provider=str(metadata.get("provider")) if metadata.get("provider") is not None else provider.name,
+            provider_model=str(metadata.get("model")) if isinstance(metadata.get("model"), str) else None,
+            provider_request_id=str(metadata.get("request_id")) if isinstance(metadata.get("request_id"), str) else None,
+            provider_metadata=metadata,
+            created_at=datetime.now(timezone.utc),
+        )
+        return await repository.create_plan_revision(
+            user.access_token, project_id, payload, plan
+        )
+    except (SupabaseUnavailable, SupabaseTokenRejected) as exc:
+        raise _supabase_http_error(exc) from exc
+    except PlanNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PlanConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except AIProviderError as exc:
+        raise _analysis_http_error(exc) from exc
+
+
+@app.get("/api/projects/{project_id}/plans", response_model=list[PlanRecord])
+async def list_plans(
+    project_id: UUID,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> list[PlanRecord]:
+    try:
+        project = await repository.get_project(user.access_token, project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        return await repository.list_plans(user.access_token, project_id)
+    except (SupabaseUnavailable, SupabaseTokenRejected) as exc:
+        raise _supabase_http_error(exc) from exc
+
+
+@app.get("/api/projects/{project_id}/plans/{plan_id}", response_model=PlanRecord)
+async def get_plan(
+    project_id: UUID,
+    plan_id: UUID,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> PlanRecord:
+    try:
+        project = await repository.get_project(user.access_token, project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        plan = await repository.get_plan(user.access_token, project_id, plan_id)
+        if plan is None:
+            raise HTTPException(status_code=404, detail="Plan not found.")
+        return plan
+    except (SupabaseUnavailable, SupabaseTokenRejected) as exc:
+        raise _supabase_http_error(exc) from exc
 
 
 @app.post("/api/feedback", response_model=FeedbackRecord, status_code=201)

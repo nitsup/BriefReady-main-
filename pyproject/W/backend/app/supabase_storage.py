@@ -22,6 +22,10 @@ from app.schemas import (
     ProjectCreate,
     ProjectRecord,
     ProjectUpdate,
+    PlanCreate,
+    PlanRecord,
+    PlanMilestone,
+    PlanTask,
 )
 
 
@@ -39,6 +43,14 @@ class ConversationNotFound(RuntimeError):
 
 class ConversationConflict(RuntimeError):
     """Raised when a conversation version or idempotency key conflicts."""
+
+
+class PlanNotFound(RuntimeError):
+    """Raised when a plan or project is not visible to the caller."""
+
+
+class PlanConflict(RuntimeError):
+    """Raised when plan context or idempotency conflicts."""
 
 
 class SupabaseRepository:
@@ -164,6 +176,8 @@ class SupabaseRepository:
             raise SupabaseUnavailable("Supabase returned an invalid conversation response.")
         error = data.get("error")
         if error is not None:
+            if function == "create_project_plan_revision":
+                return data
             if not isinstance(error, str):
                 raise SupabaseUnavailable("Supabase could not update the conversation.")
             if error in {"not_found", "suggestion_not_found"}:
@@ -189,7 +203,7 @@ class SupabaseRepository:
             "POST",
             "projects",
             access_token,
-            params={"select": "id,owner_id,title,description,status,created_at,updated_at"},
+            params={"select": "id,owner_id,title,description,status,project_type,custom_project_type,created_at,updated_at"},
             body=payload.model_dump(mode="json"),
             prefer="return=representation",
         )
@@ -204,7 +218,7 @@ class SupabaseRepository:
             "projects",
             access_token,
             params={
-                "select": "id,owner_id,title,description,status,created_at,updated_at",
+                "select": "id,owner_id,title,description,status,project_type,custom_project_type,created_at,updated_at",
                 "order": "created_at.desc",
             },
         )
@@ -220,7 +234,7 @@ class SupabaseRepository:
             "projects",
             access_token,
             params={
-                "select": "id,owner_id,title,description,status,created_at,updated_at",
+                "select": "id,owner_id,title,description,status,project_type,custom_project_type,created_at,updated_at",
                 "id": f"eq.{project_id}",
                 "limit": "1",
             },
@@ -239,7 +253,7 @@ class SupabaseRepository:
             "projects",
             access_token,
             params={
-                "select": "id,owner_id,title,description,status,created_at,updated_at",
+                "select": "id,owner_id,title,description,status,project_type,custom_project_type,created_at,updated_at",
                 "id": f"eq.{project_id}",
             },
             body=payload.model_dump(mode="json", exclude_unset=True),
@@ -406,7 +420,8 @@ class SupabaseRepository:
             params={
                 "select": (
                     "id,conversation_id,position,role,content,client_request_id,"
-                    "state_version,created_at"
+                    "state_version,provider,provider_model,provider_request_id,"
+                    "provider_metadata,created_at"
                 ),
                 "conversation_id": f"eq.{conversation_id}",
                 "order": "position.asc",
@@ -481,6 +496,161 @@ class SupabaseRepository:
             raise SupabaseUnavailable(
                 "Supabase returned an invalid conversation turn."
             ) from exc
+
+    async def update_conversation_message_provider_metadata(
+        self,
+        access_token: str,
+        conversation_id: UUID,
+        message_id: UUID,
+        metadata: dict[str, object],
+    ) -> ConversationMessage:
+        request_id = metadata.get("request_id")
+        model = metadata.get("model")
+        data = await self._request(
+            "PATCH",
+            "conversation_messages",
+            access_token,
+            params={
+                "select": (
+                    "id,conversation_id,position,role,content,client_request_id,"
+                    "state_version,provider,provider_model,provider_request_id,"
+                    "provider_metadata,created_at"
+                ),
+                "conversation_id": f"eq.{conversation_id}",
+                "id": f"eq.{message_id}",
+            },
+            body={
+                "provider": "adaption",
+                "provider_model": str(model) if isinstance(model, str) else None,
+                "provider_request_id": str(request_id) if isinstance(request_id, str) else None,
+                "provider_metadata": metadata,
+            },
+            prefer="return=representation",
+        )
+        messages = self._conversation_messages(data)
+        if len(messages) != 1:
+            raise SupabaseUnavailable("Supabase did not return the provider metadata update.")
+        return messages[0]
+
+    async def get_plan_by_request_id(
+        self,
+        access_token: str,
+        project_id: UUID,
+        conversation_id: UUID,
+        client_request_id: UUID,
+    ) -> PlanRecord | None:
+        data = await self._request(
+            "GET",
+            "project_plans",
+            access_token,
+            params={
+                "select": "*",
+                "project_id": f"eq.{project_id}",
+                "conversation_id": f"eq.{conversation_id}",
+                "client_request_id": f"eq.{client_request_id}",
+                "limit": "1",
+            },
+        )
+        records = data if isinstance(data, list) else []
+        if not records:
+            return None
+        return await self._hydrate_plan(access_token, records[0])
+
+    async def _hydrate_plan(
+        self,
+        access_token: str,
+        plan_row: dict[str, Any],
+    ) -> PlanRecord:
+        plan_id = plan_row["id"]
+        milestones_data = await self._request(
+            "GET", "project_plan_milestones", access_token,
+            params={"select": "*", "plan_id": f"eq.{plan_id}", "order": "position.asc"},
+        )
+        tasks_data = await self._request(
+            "GET", "project_plan_tasks", access_token,
+            params={"select": "*", "plan_id": f"eq.{plan_id}", "order": "position.asc"},
+        )
+        try:
+            payload = dict(plan_row)
+            payload["dynamic_sections"] = plan_row.get("dynamic_sections") or []
+            payload["milestones"] = [
+                PlanMilestone.model_validate({
+                    "id": item["id"], "position": item["position"],
+                    "title": item["title"], "description": item["description"],
+                    "acceptance_criteria": item.get("acceptance_criteria") or [],
+                }) for item in (milestones_data or [])
+            ]
+            payload["tasks"] = [
+                PlanTask.model_validate({
+                    "id": item["id"], "milestone_id": item["milestone_id"],
+                    "position": item["position"], "title": item["title"],
+                    "description": item["description"],
+                    "acceptance_criteria": item["acceptance_criteria"],
+                    "effort": item.get("effort"),
+                    "evidence_quotes": item.get("evidence_quotes") or [],
+                }) for item in (tasks_data or [])
+            ]
+            return PlanRecord.model_validate(payload)
+        except (ValidationError, KeyError, TypeError) as exc:
+            raise SupabaseUnavailable("Supabase returned an invalid plan response.") from exc
+
+    async def list_plans(
+        self,
+        access_token: str,
+        project_id: UUID,
+    ) -> list[PlanRecord]:
+        data = await self._request(
+            "GET",
+            "project_plans",
+            access_token,
+            params={"select": "*", "project_id": f"eq.{project_id}", "order": "revision.desc"},
+        )
+        rows = data if isinstance(data, list) else []
+        return [await self._hydrate_plan(access_token, row) for row in rows]
+
+    async def get_plan(
+        self,
+        access_token: str,
+        project_id: UUID,
+        plan_id: UUID,
+    ) -> PlanRecord | None:
+        data = await self._request(
+            "GET",
+            "project_plans",
+            access_token,
+            params={"select": "*", "project_id": f"eq.{project_id}", "id": f"eq.{plan_id}", "limit": "1"},
+        )
+        rows = data if isinstance(data, list) else []
+        return await self._hydrate_plan(access_token, rows[0]) if rows else None
+
+    async def create_plan_revision(
+        self,
+        access_token: str,
+        project_id: UUID,
+        payload: PlanCreate,
+        plan: PlanRecord,
+    ) -> PlanRecord:
+        data = await self._rpc(
+            "create_project_plan_revision",
+            access_token,
+            {
+                "p_project_id": str(project_id),
+                "p_conversation_id": str(payload.conversation_id),
+                "p_expected_version": payload.expected_conversation_version,
+                "p_client_request_id": str(payload.client_request_id),
+                "p_plan": plan.model_dump(mode="json"),
+            },
+        )
+        if data.get("error") is not None:
+            error = data["error"]
+            if error == "not_found":
+                raise PlanNotFound("Project or conversation not found.")
+            if error in {"version_conflict", "idempotency_conflict"}:
+                raise PlanConflict("The plan context changed or conflicts.")
+        plan_row = data.get("plan")
+        if not isinstance(plan_row, dict):
+            raise SupabaseUnavailable("Supabase returned an invalid plan response.")
+        return await self._hydrate_plan(access_token, plan_row)
 
     async def decide_conversation_suggestion(
         self,

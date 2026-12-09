@@ -1,6 +1,8 @@
 # BriefReady Backend
 
-FastAPI backend for analyzing pasted client requests, generating a cautious project brief, and collecting/administering user feedback.
+FastAPI backend for analyzing project requests, maintaining persistent adaptive
+project discovery, generating revisable plans, and collecting/administering user
+feedback.
 
 ## Local setup
 
@@ -63,13 +65,17 @@ The development server binds only to loopback; it is not exposed to the LAN.
 - `POST /api/analyze/stream` accepts the same payload and emits Server-Sent Events: `status`, `result`, `done` (or `error`). Requires a Supabase bearer access token. The `status` payload identifies `analysis_source`; this endpoint sends a complete result, not token-by-token model output.
 - `POST /api/projects`, `GET /api/projects`, `GET /api/projects/{project_id}`, `PATCH /api/projects/{project_id}`, and `DELETE /api/projects/{project_id}` provide authenticated, owner-scoped project operations.
 - `POST /api/projects/{project_id}/analysis-runs` analyzes and persists a result for an owned project. `GET /api/projects/{project_id}/analysis-runs` and `GET /api/projects/{project_id}/analysis-runs/{run_id}` read its owner-scoped history.
+- Projects accept the 24 `project_type` slugs defined by `ProjectType`; `other` may include a `custom_project_type`.
+- `POST /api/projects/{project_id}/conversations`, `GET /api/projects/{project_id}/conversations`, and `GET|PATCH /api/projects/{project_id}/conversations/{conversation_id}` create, list, restore, rename, and archive conversations.
+- `POST /api/projects/{project_id}/conversations/{conversation_id}/messages` submits a discovery turn or explicit `skip_question` action. `PATCH /api/projects/{project_id}/conversations/{conversation_id}/suggestions/{suggestion_id}` records explicit approval or rejection.
+- `POST /api/projects/{project_id}/plans` generates an idempotent plan revision from the current conversation; `GET /api/projects/{project_id}/plans` and `GET /api/projects/{project_id}/plans/{plan_id}` read plan history.
 - `POST /api/feedback` accepts a name, valid email, feedback type, message, and optional context.
 - `GET /api/admin/feedback` and `PATCH /api/admin/feedback/{feedback_id}` require `X-Admin-Key`.
 
 The analysis keeps confirmed details grounded in explicit source fragments. Each confirmed/unclear quote is normalized and substring-verified against the original text; verified matches include half-open character offsets. Unverified items are excluded from confirmed brief/checklist content. Missing decisions are preset-aware and displayed as **To be confirmed**. Briefs and questions include email and WhatsApp/chat variants.
 `POST /api/analyze` returns `X-Analysis-Source: adaption` for live model output or `X-Analysis-Source: deterministic_fallback` when the explicitly selected offline provider is used. This header is exposed through CORS.
 
-Private routes require `Authorization: Bearer <Supabase access token>`. The backend verifies the token signature, issuer, audience, expiry, and UUID subject. Project data requests send the public anon/publishable key and that same caller JWT to Supabase REST, where the approved row-level security policies enforce ownership. The owner ID is never accepted from project-create or project-update bodies. The health endpoint and public feedback submission remain unauthenticated; admin feedback continues to use `X-Admin-Key`.
+Private routes require `Authorization: Bearer <Supabase access token>`. The backend verifies the token signature, issuer, audience, expiry, and UUID subject. Project data requests send the public anon/publishable key and that same caller JWT to Supabase REST, where row-level security policies enforce ownership. The owner ID is never accepted from project-create or project-update bodies. Conversation state preserves evidence-backed facts separately from inferences, conflicts, unresolved questions, and suggestions; suggestions remain unconfirmed until explicitly approved. Plans are immutable revisions tied to a conversation version, with domain-shaped sections and ordered milestones/tasks. The health endpoint and public feedback submission remain unauthenticated; admin feedback continues to use `X-Admin-Key`.
 
 ## Configuration
 
@@ -79,7 +85,7 @@ All settings are optional process environment variables:
 | --- | --- | --- |
 | `DATABASE_URL` | unset | PostgreSQL connection string. Supports `postgres://`, `postgresql://`, and `postgresql+psycopg://`. |
 | `ADMIN_API_KEY` | `briefready-dev-admin` | Admin header secret; set a strong private value in production. |
-| `AI_PROVIDER` | `mock` | `mock` (the default), `fallback`, or `deterministic` selects offline analysis; `adaption` selects live Adaption analysis. The result labels the source, and provider errors do not fall back silently. |
+| `AI_PROVIDER` | `mock` | `mock` (the default), `fallback`, or `deterministic` selects offline analysis; `adaption` selects live Adaption inference for analysis, project discovery, and plans. The result labels its source, and provider errors do not fall back silently. |
 | `ADAPTION_API_KEY` | unset | Credential passed to the Adaption SDK; this is the SDK's documented key name. |
 | `ADAPTION_MODEL` | unset | Required for `AI_PROVIDER=adaption`; set to a model available to the account (the SDK documents model listing). No model is assumed by the backend. |
 | `ADAPTION_TIMEOUT_SECONDS` | `30` | Per-request timeout passed to the SDK; allowed range is 1–180 seconds. |
@@ -102,6 +108,28 @@ uvicorn app.main:app --host 0.0.0.0 --port $PORT
 Set `DATABASE_URL` to the Render PostgreSQL internal URL and configure `ADMIN_API_KEY`, `CORS_ORIGINS`, and provider settings in the Render dashboard. To enable live analysis, set `AI_PROVIDER=adaption`, `ADAPTION_API_KEY`, and `ADAPTION_MODEL` to values configured in the Adaption account. Host the frontend on Cloudflare Pages and set its exact origin in `CORS_ORIGINS` if it is not a `pages.dev` hostname.
 
 For authenticated project storage, configure `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `SUPABASE_JWT_AUDIENCE` in the backend environment, and ensure the Supabase project issues ES256 access tokens. Apply the already-approved projects/analysis-runs migration through the authorized database workflow; this backend change does not apply migrations.
+
+The intelligence-engine schema is an additive migration at
+`supabase/migrations/20261209001228_add_intelligence_engine.sql`. Apply the
+existing migrations in this order:
+
+1. `20261208094216_create_projects_and_analysis_runs.sql`
+2. `20261208205605_create_project_conversations.sql`
+3. `20261209001228_add_intelligence_engine.sql`
+
+Verify the full sequence in an isolated Supabase project and review its RLS
+policies before any rollout. Do not apply it from the application or against
+production as part of local tests.
+
+## Project intelligence
+
+The conversation API uses the configured live provider and returns a structured
+discovery state with provenance; the `mock` provider intentionally rejects
+conversation and plan generation rather than fabricating model responses.
+Discovery state and plan revisions are stored in Supabase, not the feedback
+PostgreSQL database. Plans are generated against a specific conversation version;
+subsequent discovery changes can produce a new revision without overwriting the
+prior plan. Provider usage metadata is stored when returned by the provider.
 
 ## Round 2 architecture notes
 
