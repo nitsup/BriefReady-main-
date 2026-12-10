@@ -67,6 +67,28 @@ class SupabaseRepository:
         self._anon_key = settings.supabase_anon_key.get_secret_value()
         self._transport_factory = transport_factory
 
+    async def check_connectivity(self) -> None:
+        """Check PostgREST reachability without accessing project data."""
+        transport = self._transport_factory() if self._transport_factory else None
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(2.0),
+                transport=transport,
+            ) as client:
+                async with client.stream(
+                    "GET",
+                    f"{self._base_url}/",
+                    headers={"apikey": self._anon_key, "Accept": "application/json"},
+                ) as response:
+                    if not 200 <= response.status_code < 300:
+                        raise SupabaseUnavailable(
+                            "Supabase project storage is unavailable."
+                        )
+        except httpx.RequestError as exc:
+            raise SupabaseUnavailable(
+                "Supabase project storage is unavailable."
+            ) from exc
+
     async def _request(
         self,
         method: str,
@@ -471,9 +493,10 @@ class SupabaseRepository:
         user_content: str,
         assistant_content: str,
         next_state: DiscoveryState,
+        generated_title: str | None = None,
     ) -> tuple[ConversationRecord, ConversationMessage, ConversationMessage]:
         data = await self._rpc(
-            "append_project_conversation_turn",
+            "append_project_conversation_turn_v2",
             access_token,
             {
                 "p_project_id": str(project_id),
@@ -483,9 +506,25 @@ class SupabaseRepository:
                 "p_user_message_id": str(user_message_id),
                 "p_user_content": user_content,
                 "p_assistant_content": assistant_content,
-                "p_next_state": next_state.model_dump(mode="json"),
+                "p_next_state": next_state.model_dump(
+                    mode="json", exclude_none=True
+                ),
+                "p_generated_title": generated_title,
             },
         )
+        error = data.get("error")
+        if error == "not_found":
+            raise ConversationNotFound("Conversation not found.")
+        if error in {
+            "version_conflict",
+            "idempotency_conflict",
+            "archived",
+        }:
+            raise ConversationConflict(
+                "The conversation changed or cannot accept this turn."
+            )
+        if error == "incomplete_turn":
+            raise SupabaseUnavailable("Supabase returned an incomplete saved turn.")
         try:
             return (
                 self._conversation_record(data["conversation"]),
@@ -662,7 +701,7 @@ class SupabaseRepository:
         expected_version: int,
     ) -> ConversationRecord:
         data = await self._rpc(
-            "decide_project_conversation_suggestion",
+            "decide_project_conversation_suggestion_v2",
             access_token,
             {
                 "p_project_id": str(project_id),
@@ -672,6 +711,17 @@ class SupabaseRepository:
                 "p_expected_version": expected_version,
             },
         )
+        error = data.get("error")
+        if error in {"not_found", "suggestion_not_found"}:
+            raise ConversationNotFound("Suggestion not found.")
+        if error in {
+            "version_conflict",
+            "decision_conflict",
+            "project_changed",
+        }:
+            raise ConversationConflict(
+                "The conversation or project changed. Reload and review the proposal."
+            )
         try:
             return self._conversation_record(data["conversation"])
         except (KeyError, ValidationError, TypeError) as exc:

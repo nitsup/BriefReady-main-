@@ -1,5 +1,6 @@
 """Merge validated AI drafts into provenance-preserving discovery state."""
 
+import re
 from uuid import UUID, uuid4
 
 from app.schemas import (
@@ -8,15 +9,22 @@ from app.schemas import (
     DiscoveryAssumption,
     DiscoveryConflict,
     DiscoveryEvidence,
+    DiscoveryNextAction,
     DiscoveryState,
     DiscoverySuggestion,
     ProjectRecord,
     ProjectUnderstanding,
+    ProjectMetadataSnapshot,
+    ProjectMetadataUpdate,
     SecondaryDomain,
     BoundedProjectFact,
 )
 from app.services.ai_discovery import AIDiscoveryTurn
 from app.services.ai_provider import AIProviderUpstreamError
+
+
+def _normalized_detail(value: str) -> str:
+    return re.sub(r"[\W_]+", " ", value.casefold(), flags=re.UNICODE).strip()
 
 
 def build_discovery_update(
@@ -139,6 +147,33 @@ def build_discovery_update(
         )
         suggestion_keys.add(item.statement.casefold())
 
+    if draft.project_update is not None:
+        update = draft.project_update
+        proposal = ProjectMetadataUpdate(
+            title=update.title,
+            description=update.description,
+            project_type=update.project_type,
+            custom_project_type=update.custom_project_type,
+            based_on=ProjectMetadataSnapshot(
+                title=project.title,
+                description=project.description,
+                project_type=project.project_type,
+                custom_project_type=project.custom_project_type,
+            ),
+        )
+        key = update.statement.casefold()
+        if key not in suggestion_keys:
+            suggestions.append(
+                DiscoverySuggestion(
+                    id=uuid4(),
+                    statement=update.statement,
+                    rationale=update.rationale,
+                    status="pending",
+                    project_update=proposal,
+                )
+            )
+            suggestion_keys.add(key)
+
     questions = list(dict.fromkeys(draft.unresolved_questions))
     if draft.next_question and draft.next_question not in questions:
         questions.insert(0, draft.next_question)
@@ -166,6 +201,12 @@ def build_discovery_update(
         )
         if getattr(ai_understanding, name) is not None
     }
+    understanding_updates.update(
+        {
+            name: [] if name == "secondary_domains" else None
+            for name in ai_understanding.clear_fields
+        }
+    )
     if ai_understanding.secondary_domains:
         understanding_updates["secondary_domains"] = [
             SecondaryDomain.model_validate(item.model_dump())
@@ -187,7 +228,13 @@ def build_discovery_update(
     )
 
     facts = list(current.facts)
-    fact_keys = {(item.category, item.detail.casefold()) for item in facts}
+    fact_keys: dict[tuple[str, str], int] = {}
+    for index, item in enumerate(facts):
+        key = (
+            item.category,
+            item.field_key or _normalized_detail(item.detail),
+        )
+        fact_keys.setdefault(key, index)
     for item in draft.facts:
         evidence = []
         for quote in item.evidence_quotes:
@@ -199,16 +246,43 @@ def build_discovery_update(
             "confirmed", "contradictory", "placeholder", "ignored"
         } and not evidence:
             continue
-        if (item.category, item.detail.casefold()) in fact_keys:
+        fact_key = item.field_key or _normalized_detail(item.detail)
+        key = (item.category, fact_key)
+        existing_index = fact_keys.get(key)
+        if existing_index is not None:
+            existing = facts[existing_index]
+            merged_evidence = list(existing.evidence)
+            for source in evidence:
+                if source not in merged_evidence:
+                    merged_evidence.append(source)
+            if (
+                _normalized_detail(existing.detail) != _normalized_detail(item.detail)
+                and item.classification == "confirmed"
+                and evidence
+            ):
+                facts[existing_index] = BoundedProjectFact(
+                    category=item.category,
+                    classification=item.classification,
+                    field_key=item.field_key or existing.field_key,
+                    detail=item.detail,
+                    why_it_matters=item.why_it_matters,
+                    evidence=merged_evidence,
+                )
+            elif merged_evidence != existing.evidence:
+                facts[existing_index] = existing.model_copy(
+                    update={"evidence": merged_evidence}
+                )
             continue
         try:
             facts.append(BoundedProjectFact(
                 category=item.category,
                 classification=item.classification,
+                field_key=item.field_key,
                 detail=item.detail,
+                why_it_matters=item.why_it_matters,
                 evidence=evidence,
             ))
-            fact_keys.add((item.category, item.detail.casefold()))
+            fact_keys[key] = len(facts) - 1
         except (ValueError, TypeError):
             continue
 
@@ -223,4 +297,9 @@ def build_discovery_update(
         facts=facts,
         readiness=draft.readiness,
         next_question_priority=draft.next_question_priority,
+        next_question_rationale=draft.next_question_rationale,
+        next_actions=[
+            DiscoveryNextAction.model_validate(item.model_dump())
+            for item in draft.next_actions
+        ],
     )

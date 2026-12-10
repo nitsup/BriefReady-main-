@@ -125,14 +125,63 @@ class FeedbackRecord(StrictModel):
     status: FeedbackStatus
 
 
+class StorageHealth(StrictModel):
+    """Configuration and observed availability for one storage subsystem."""
+
+    mode: StrictStr
+    configured: bool
+    available: bool | None
+    status: Literal["available", "unavailable", "not_configured", "not_checked"]
+
+
+class ProjectStorageHealth(StorageHealth):
+    """Supabase reachability and schema-verification status."""
+
+    schema_status: Literal["not_checked"]
+
+
+class AIProviderHealth(StrictModel):
+    """Provider configuration without implying a live inference check."""
+
+    selected: StrictStr
+    configured: bool
+    mode: Literal["mock", "live", "unsupported"]
+    availability: Literal["not_checked"]
+    conversations_supported: bool
+    plans_supported: bool
+
+
+class ReadinessResponse(StrictModel):
+    """Supabase storage reachability only, not complete application readiness."""
+
+    status: Literal["ready", "not_ready"]
+    scope: Literal["supabase_storage_reachability"]
+    project_storage: ProjectStorageHealth
+    migrations: Literal["not_checked"]
+    unverified_checks: list[
+        Literal[
+            "database_migrations",
+            "required_tables",
+            "required_rpcs",
+            "rls_policies",
+            "supabase_auth_jwks",
+            "live_ai_provider",
+        ]
+    ]
+
+
 class HealthResponse(StrictModel):
-    """Service and dependency availability."""
+    """Liveness and independently reported backend subsystem status."""
 
     status: Literal["ok", "degraded"]
     version: StrictStr
     database: Literal["postgresql", "memory", "unavailable"]
     provider: StrictStr
     provider_configured: bool
+    process_status: Literal["healthy"]
+    feedback_storage: StorageHealth
+    project_storage: ProjectStorageHealth
+    ai_provider: AIProviderHealth
 
 
 class ProjectCreate(StrictModel):
@@ -280,6 +329,39 @@ class DiscoverySuggestion(StrictModel):
     statement: StrictStr = Field(min_length=1, max_length=1_000)
     rationale: StrictStr = Field(min_length=1, max_length=1_000)
     status: SuggestionStatus = "pending"
+    project_update: "ProjectMetadataUpdate | None" = None
+
+
+class ProjectMetadataSnapshot(StrictModel):
+    """Project metadata captured when an AI proposal was produced."""
+
+    title: StrictStr = Field(min_length=1, max_length=200)
+    description: StrictStr = Field(max_length=10_000)
+    project_type: ProjectType
+    custom_project_type: StrictStr | None = Field(default=None, max_length=120)
+
+
+class ProjectMetadataUpdate(StrictModel):
+    """Approval-gated project metadata update with a stale-write baseline."""
+
+    title: StrictStr | None = Field(default=None, min_length=1, max_length=200)
+    description: StrictStr | None = Field(default=None, max_length=10_000)
+    project_type: ProjectType | None = None
+    custom_project_type: StrictStr | None = Field(default=None, max_length=120)
+    based_on: ProjectMetadataSnapshot
+
+    @model_validator(mode="after")
+    def require_update_and_validate_custom_type(self) -> "ProjectMetadataUpdate":
+        mutable = self.model_fields_set - {"based_on", "custom_project_type"}
+        if not mutable and "custom_project_type" not in self.model_fields_set:
+            raise ValueError("A project metadata update must change at least one field.")
+        effective_type = self.project_type or self.based_on.project_type
+        if effective_type == "other":
+            if self.custom_project_type is not None and not self.custom_project_type.strip():
+                raise ValueError("custom_project_type cannot be blank.")
+        elif self.custom_project_type is not None:
+            raise ValueError("custom_project_type is only allowed for project_type='other'.")
+        return self
 
 
 FactCategory = Literal[
@@ -316,7 +398,11 @@ class BoundedProjectFact(StrictModel):
     category: FactCategory
     classification: FactClassification
     status: FactClassification | None = None
+    field_key: StrictStr | None = Field(
+        default=None, min_length=1, max_length=80, pattern=r"^[a-z][a-z0-9_]*$"
+    )
     detail: StrictStr = Field(min_length=1, max_length=1_000)
+    why_it_matters: StrictStr | None = Field(default=None, max_length=1_000)
     evidence: list[DiscoveryEvidence] = Field(default_factory=list, max_length=20)
 
     @model_validator(mode="after")
@@ -349,6 +435,16 @@ class DiscoveryState(StrictModel):
     facts: list[BoundedProjectFact] = Field(default_factory=list, max_length=500)
     readiness: Literal["needs_discovery", "provisional_ready", "ready"] = "needs_discovery"
     next_question_priority: Literal["critical", "high", "medium", "low"] | None = None
+    next_question_rationale: StrictStr | None = Field(default=None, max_length=1_000)
+    next_actions: list["DiscoveryNextAction"] = Field(default_factory=list, max_length=8)
+
+
+class DiscoveryNextAction(StrictModel):
+    """A contextual prompt the user can choose to continue product work."""
+
+    label: StrictStr = Field(min_length=1, max_length=80)
+    prompt: StrictStr = Field(min_length=1, max_length=500)
+    rationale: StrictStr | None = Field(default=None, max_length=500)
 
 
 class ConversationCreate(StrictModel):

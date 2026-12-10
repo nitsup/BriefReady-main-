@@ -102,6 +102,13 @@ class PostgresFeedbackRepository:
         elif normalized_url.startswith("postgresql://"):
             normalized_url = normalized_url.replace("postgresql://", "postgresql+psycopg://", 1)
         self._engine = create_engine(normalized_url, pool_pre_ping=True)
+        self._health_engine = create_engine(
+            normalized_url,
+            connect_args={
+                "connect_timeout": 2,
+                "options": "-c statement_timeout=2000",
+            },
+        )
         self._sessions = sessionmaker(bind=self._engine, expire_on_commit=False)
 
     def _ensure_schema(self) -> None:
@@ -157,7 +164,7 @@ class PostgresFeedbackRepository:
     def check(self) -> bool:
         """Return whether the configured PostgreSQL connection is responsive."""
         try:
-            with self._engine.connect() as connection:
+            with self._health_engine.connect() as connection:
                 connection.exec_driver_sql("SELECT 1")
             return True
         except SQLAlchemyError:

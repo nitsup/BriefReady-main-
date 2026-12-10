@@ -1,5 +1,6 @@
 """FastAPI application entry point for BriefReady."""
 
+import asyncio
 import json
 import logging
 from datetime import datetime, timezone
@@ -29,10 +30,14 @@ from app.schemas import (
     FeedbackCreate,
     FeedbackRecord,
     FeedbackStatusUpdate,
+    AIProviderHealth,
     HealthResponse,
     ProjectCreate,
     ProjectRecord,
     ProjectUpdate,
+    ProjectStorageHealth,
+    ReadinessResponse,
+    StorageHealth,
     PlanCreate,
     PlanRecord,
     PlanMilestone,
@@ -65,6 +70,7 @@ from app.supabase_storage import (
 )
 
 logger = logging.getLogger("briefready")
+HEALTH_CHECK_TIMEOUT_SECONDS = 2.5
 
 app = FastAPI(title="BriefReady API", version="1.0.0")
 settings = get_settings()
@@ -183,25 +189,159 @@ def _configured_analysis_source() -> str:
 
 @app.get("/health", response_model=HealthResponse)
 async def health() -> HealthResponse:
-    """Report service, storage, and provider configuration status."""
+    """Report process liveness and independent subsystem status."""
     try:
         provider = get_ai_provider(settings)
         provider_name = provider.name
         provider_configured = provider.configured
     except AIProviderError:
-        provider_name = settings.ai_provider
-        provider_configured = bool(settings.adaption_api_key)
+        provider_name = settings.ai_provider.strip().lower()
+        provider_configured = False
 
-    database_status = feedback_repository.backend
-    if database_status == "postgresql" and not feedback_repository.check():
-        database_status = "unavailable"
-    degraded = database_status == "unavailable"
+    feedback_status = await _feedback_storage_health()
+    feedback_mode = feedback_status.mode
+    database_status = (
+        feedback_mode
+        if feedback_status.available
+        else "unavailable"
+    )
+    supabase_configured = (
+        settings.supabase_url is not None and settings.supabase_anon_key is not None
+    )
+    project_status = _project_storage_status(
+        configured=supabase_configured,
+        available=None,
+        checked=False,
+    )
+    provider_mode = (
+        "mock"
+        if provider_name == "mock"
+        else "live"
+        if provider_name == "adaption"
+        else "unsupported"
+    )
+    live_provider_configured = provider_mode == "live" and provider_configured
     return HealthResponse(
-        status="degraded" if degraded else "ok",
+        status="ok",
         version=settings.app_version,
         database=database_status,
         provider=provider_name,
         provider_configured=provider_configured,
+        process_status="healthy",
+        feedback_storage=feedback_status,
+        project_storage=project_status,
+        ai_provider=AIProviderHealth(
+            selected=provider_name,
+            configured=provider_configured,
+            mode=provider_mode,
+            availability="not_checked",
+            conversations_supported=live_provider_configured,
+            plans_supported=live_provider_configured,
+        ),
+    )
+
+
+@app.get("/ready", response_model=ReadinessResponse)
+async def readiness(response: Response) -> ReadinessResponse:
+    """Report Supabase PostgREST storage reachability only."""
+    supabase_configured = (
+        settings.supabase_url is not None and settings.supabase_anon_key is not None
+    )
+    if not supabase_configured:
+        project_status = _project_storage_status(
+            configured=False,
+            available=False,
+            checked=True,
+        )
+    else:
+        try:
+            repository = SupabaseRepository(settings)
+            await asyncio.wait_for(
+                repository.check_connectivity(),
+                timeout=HEALTH_CHECK_TIMEOUT_SECONDS,
+            )
+            project_status = _project_storage_status(
+                configured=True,
+                available=True,
+                checked=True,
+            )
+        except (SupabaseUnavailable, TimeoutError) as exc:
+            logger.warning(
+                "Project storage readiness check failed (%s).",
+                type(exc).__name__,
+            )
+            project_status = _project_storage_status(
+                configured=True,
+                available=False,
+                checked=True,
+            )
+
+    is_reachable = project_status.available is True
+    if not is_reachable:
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    return ReadinessResponse(
+        status="ready" if is_reachable else "not_ready",
+        scope="supabase_storage_reachability",
+        project_storage=project_status,
+        migrations="not_checked",
+        unverified_checks=[
+            "database_migrations",
+            "required_tables",
+            "required_rpcs",
+            "rls_policies",
+            "supabase_auth_jwks",
+            "live_ai_provider",
+        ],
+    )
+
+
+async def _feedback_storage_health() -> StorageHealth:
+    """Check configured feedback storage within a short, bounded interval."""
+    mode = feedback_repository.backend
+    try:
+        available = await asyncio.wait_for(
+            asyncio.to_thread(feedback_repository.check),
+            timeout=HEALTH_CHECK_TIMEOUT_SECONDS,
+        )
+    except TimeoutError:
+        available = False
+        logger.warning("Feedback storage health check timed out.")
+    except Exception as exc:
+        available = False
+        logger.warning(
+            "Feedback storage health check failed (%s).",
+            type(exc).__name__,
+        )
+    return StorageHealth(
+        mode=mode,
+        configured=mode != "memory",
+        available=available,
+        status="available" if available else "unavailable",
+    )
+
+
+def _project_storage_status(
+    *,
+    configured: bool,
+    available: bool | None,
+    checked: bool,
+) -> ProjectStorageHealth:
+    """Build a safe Supabase status without exposing configuration values."""
+    if not configured:
+        status_name = "not_configured"
+        mode = "unconfigured"
+    elif not checked:
+        status_name = "not_checked"
+        mode = "supabase"
+    else:
+        status_name = "available" if available else "unavailable"
+        mode = "supabase"
+    return ProjectStorageHealth(
+        mode=mode,
+        configured=configured,
+        available=available,
+        status=status_name,
+        schema_status="not_checked",
     )
 
 
@@ -656,6 +796,13 @@ async def submit_conversation_message(
                 payload.content,
                 assistant_content,
                 next_state,
+                (
+                    draft.conversation_title.strip()
+                    if not detail.messages
+                    and detail.conversation.title.strip().casefold()
+                    in {"new conversation", "new chat"}
+                    else None
+                ),
             )
         )
         metadata = getattr(draft, "provider_metadata", None)

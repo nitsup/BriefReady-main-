@@ -129,6 +129,7 @@ class FakeConversationRepository:
         user_content,
         assistant_content,
         next_state,
+        generated_title=None,
     ):
         detail = await self.get_conversation(token, project_id, conversation_id)
         if detail is None:
@@ -157,7 +158,12 @@ class FakeConversationRepository:
             created_at=_NOW,
         )
         updated = detail.conversation.model_copy(
-            update={"state": next_state, "version": version, "updated_at": _NOW}
+            update={
+                "state": next_state,
+                "version": version,
+                "updated_at": _NOW,
+                "title": generated_title or detail.conversation.title,
+            }
         )
         self.conversations[conversation_id] = updated
         self.messages[conversation_id].extend([user_message, assistant_message])
@@ -206,6 +212,20 @@ class FakeConversationRepository:
                     suggestion_id=suggestion.id,
                 )
             )
+            if suggestion.project_update is not None:
+                project = self.projects[project_id]
+                proposal = suggestion.project_update
+                if project.model_dump(
+                    include=set(proposal.based_on.model_dump().keys())
+                ) != proposal.based_on.model_dump():
+                    raise ConversationConflict("Project metadata changed after the proposal.")
+                updates = proposal.model_dump(
+                    exclude={"based_on"},
+                    exclude_unset=True,
+                )
+                if updates.get("project_type") not in {None, "other"}:
+                    updates["custom_project_type"] = None
+                self.projects[project_id] = project.model_copy(update=updates)
         state = detail.conversation.state.model_copy(
             update={
                 "version": expected_version + 1,
@@ -362,6 +382,93 @@ def test_message_turn_persists_state_and_duplicate_submission_is_idempotent(
     assert repeated.json()["assistant_message"]["id"] == turn["assistant_message"]["id"]
     assert len(restored.json()["messages"]) == 2
     assert provider_calls == ["Build a website for local artists."]
+
+
+def test_ai_generated_title_is_stored_in_the_atomic_turn(
+    client,
+    conversation_repository,
+    monkeypatch,
+):
+    created = client.post(
+        f"/api/projects/{_PROJECT_A}/conversations",
+        json={},
+    ).json()
+
+    class TitledProvider:
+        async def continue_discovery(
+            self, project, conversation, user_message_id, user_content
+        ):
+            return AIDiscoveryTurn(
+                response="I understand the study goal.",
+                conversation_title="JEE Study Platform",
+                understanding={"primary_domain": "academic_study"},
+            )
+
+    monkeypatch.setattr("app.main.get_ai_provider", lambda settings: TitledProvider())
+    response = client.post(
+        f"/api/projects/{_PROJECT_A}/conversations/{created['id']}/messages",
+        json={
+            "content": "Build a platform for JEE students.",
+            "client_request_id": str(uuid4()),
+            "expected_version": 0,
+        },
+    )
+
+    assert response.status_code == 201
+    assert response.json()["conversation"]["title"] == "JEE Study Platform"
+    restored = client.get(
+        f"/api/projects/{_PROJECT_A}/conversations/{created['id']}"
+    )
+    assert restored.json()["conversation"]["title"] == "JEE Study Platform"
+
+
+def test_project_metadata_proposal_requires_approval_and_rejects_stale_baseline(
+    client,
+    conversation_repository,
+):
+    created = client.post(
+        f"/api/projects/{_PROJECT_A}/conversations",
+        json={},
+    ).json()
+    conversation_id = UUID(created["id"])
+    project = conversation_repository.projects[_PROJECT_A]
+    suggestion = DiscoverySuggestion(
+        id=uuid4(),
+        statement="Use the academic study category.",
+        rationale="The stated goal is exam preparation.",
+        project_update={
+            "project_type": "academic_study",
+            "based_on": {
+                "title": project.title,
+                "description": project.description,
+                "project_type": project.project_type,
+                "custom_project_type": project.custom_project_type,
+            },
+        },
+    )
+    current = conversation_repository.conversations[conversation_id]
+    conversation_repository.conversations[conversation_id] = current.model_copy(
+        update={"state": DiscoveryState(version=0, suggestions=[suggestion])}
+    )
+
+    pending = client.get(
+        f"/api/projects/{_PROJECT_A}/conversations/{conversation_id}"
+    ).json()["conversation"]["state"]["suggestions"][0]
+    assert pending["status"] == "pending"
+    assert conversation_repository.projects[_PROJECT_A].project_type == "other"
+
+    conversation_repository.projects[_PROJECT_A] = project.model_copy(
+        update={"title": "User's corrected title"}
+    )
+    response = client.patch(
+        f"/api/projects/{_PROJECT_A}/conversations/{conversation_id}"
+        f"/suggestions/{suggestion.id}",
+        json={"status": "approved", "expected_version": 0},
+    )
+
+    assert response.status_code == 409
+    assert conversation_repository.projects[_PROJECT_A].project_type == "other"
+    assert conversation_repository.projects[_PROJECT_A].title == "User's corrected title"
 
 
 def test_stale_message_and_provider_failure_do_not_persist_a_turn(

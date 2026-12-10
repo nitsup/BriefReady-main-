@@ -60,7 +60,8 @@ The development server binds only to loopback; it is not exposed to the LAN.
 
 ## API
 
-- `GET /health` reports service version, provider configuration, and database availability.
+- `GET /health` is a liveness endpoint. It reports process health, feedback-storage mode/availability, Supabase project-storage configuration (without a network check), and selected AI provider configuration independently. The legacy `database` field continues to describe feedback storage only.
+- `GET /ready` reports Supabase PostgREST storage reachability only. Its response scope explicitly excludes complete application or feature readiness; it does not check feedback storage, database migrations, required tables or RPCs, RLS policies, Supabase Auth/JWKS, or live AI-provider availability. It makes no AI calls.
 - `POST /api/analyze` analyzes `{"original_text": "...", "preset": "website"}`. Presets: `website`, `mobile_app`, `ui_ux_design`, and `general`. Requires a Supabase bearer access token.
 - `POST /api/analyze/stream` accepts the same payload and emits Server-Sent Events: `status`, `result`, `done` (or `error`). Requires a Supabase bearer access token. The `status` payload identifies `analysis_source`; this endpoint sends a complete result, not token-by-token model output.
 - `POST /api/projects`, `GET /api/projects`, `GET /api/projects/{project_id}`, `PATCH /api/projects/{project_id}`, and `DELETE /api/projects/{project_id}` provide authenticated, owner-scoped project operations.
@@ -95,7 +96,7 @@ All settings are optional process environment variables:
 | `SUPABASE_ANON_KEY` | unset | Public anon/publishable key sent as the Supabase `apikey` header; never use a service-role key here. |
 | `SUPABASE_JWT_AUDIENCE` | `authenticated` | Expected audience for Supabase access tokens. The current verifier accepts ES256 tokens using the project JWKS. |
 
-With no `DATABASE_URL`, feedback uses an in-memory repository (suitable for tests and development only). Set `DATABASE_URL` to Render PostgreSQL for durable production feedback. The feedback table is created idempotently on first database use.
+With no `DATABASE_URL`, feedback uses an in-memory repository (suitable for tests and development only). Set `DATABASE_URL` to Render PostgreSQL for durable production feedback. The feedback table is created idempotently on first database use. `/health` reports this feedback store separately from Supabase project/conversation storage. `/ready` reports only Supabase PostgREST storage reachability; it neither checks feedback storage nor establishes that migrations, tables, RPCs, RLS policies, Auth/JWKS, or AI services are ready.
 
 ## Render deployment
 

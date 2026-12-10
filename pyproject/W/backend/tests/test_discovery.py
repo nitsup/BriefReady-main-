@@ -10,9 +10,11 @@ import adaption
 import pytest
 
 from app.schemas import (
+    BoundedProjectFact,
     ConversationDetail,
     ConversationMessage,
     ConversationRecord,
+    DiscoveryEvidence,
     DiscoveryState,
     ProjectRecord,
 )
@@ -157,6 +159,190 @@ def test_project_description_quotes_keep_their_own_source_reference():
     assert evidence.source == "project_description"
     assert evidence.project_id == project.id
     assert evidence.message_id is None
+
+
+def test_ai_updates_are_atomic_contextual_and_approval_gated():
+    project = _project().model_copy(
+        update={
+            "title": "General learning project",
+            "project_type": "other",
+            "custom_project_type": "Learning",
+        }
+    )
+    content = (
+        "I am building a JEE preparation platform for students. "
+        "My budget is ₹30,000 and I am working alone."
+    )
+    user_message = _message("user", content)
+    draft = AIDiscoveryTurn(
+        response="A constrained JEE preparation platform is the current direction.",
+        conversation_title="JEE Prep Platform",
+        next_question="Which subject should the MVP cover first?",
+        next_question_rationale="The first subject determines the content scope.",
+        next_actions=[
+            {
+                "label": "Define the MVP",
+                "prompt": "Help me choose the smallest useful feature set.",
+                "rationale": "A solo build needs a focused first release.",
+            }
+        ],
+        understanding={
+            "primary_domain": "academic_study",
+            "objective": "Build a JEE preparation platform",
+            "intended_users": "Students preparing for JEE",
+            "selected_type_fit": "conflict",
+            "suggested_project_type": "academic_study",
+            "confidence": 0.91,
+        },
+        facts=[
+            {
+                "category": "goal",
+                "classification": "confirmed",
+                "field_key": "objective",
+                "detail": "Build a JEE preparation platform",
+                "evidence_quotes": ["JEE preparation platform"],
+            },
+            {
+                "category": "budget",
+                "classification": "confirmed",
+                "field_key": "budget_limit",
+                "detail": "Total budget is ₹30,000",
+                "why_it_matters": "The budget constrains scope and service choices.",
+                "evidence_quotes": ["My budget is ₹30,000"],
+            },
+            {
+                "category": "constraints",
+                "classification": "confirmed",
+                "field_key": "team_size",
+                "detail": "One person is building the project",
+                "why_it_matters": "The delivery plan should fit a solo developer.",
+                "evidence_quotes": ["I am working alone"],
+            },
+        ],
+        unresolved_questions=["Which subject should the MVP cover first?"],
+        project_update={
+            "title": "JEE Preparation Platform",
+            "project_type": "academic_study",
+            "statement": "Update this project to an academic-study platform.",
+            "rationale": "The project goal centers on JEE exam preparation.",
+        },
+        readiness="needs_discovery",
+    )
+
+    _, state = build_discovery_update(
+        DiscoveryState(version=0),
+        draft,
+        [],
+        project,
+        user_message.id,
+        content,
+        1,
+    )
+
+    assert state.understanding.objective == "Build a JEE preparation platform"
+    assert state.next_question_rationale == (
+        "The first subject determines the content scope."
+    )
+    assert state.next_actions[0].prompt.startswith("Help me choose")
+    assert {fact.field_key for fact in state.facts} == {
+        "objective",
+        "budget_limit",
+        "team_size",
+    }
+    budget = next(fact for fact in state.facts if fact.field_key == "budget_limit")
+    assert budget.why_it_matters is not None
+    assert budget.evidence[0].message_id == user_message.id
+    proposal = next(item for item in state.suggestions if item.project_update)
+    assert proposal.status == "pending"
+    assert proposal.project_update.project_type == "academic_study"
+    assert proposal.project_update.based_on.project_type == "other"
+    assert project.project_type == "other"
+
+
+def test_ai_can_clear_stale_secondary_domains_after_direction_change():
+    current = DiscoveryState(
+        version=0,
+        understanding={
+            "primary_domain": "software_development",
+            "secondary_domains": [
+                {"domain": "cloud deployment", "rationale": "The original plan used hosted services."}
+            ],
+            "objective": "Build a hosted application",
+        },
+    )
+    message = _message("user", "I am changing direction to an offline personal study routine.")
+    draft = AIDiscoveryTurn(
+        response="Understood. I will use the new direction.",
+        understanding={
+            "primary_domain": "personal_goals",
+            "objective": "Create an offline study routine",
+            "clear_fields": ["secondary_domains"],
+        },
+    )
+
+    _, updated = build_discovery_update(
+        current,
+        draft,
+        [],
+        _project(),
+        message.id,
+        message.content,
+        1,
+    )
+
+    assert updated.understanding is not None
+    assert updated.understanding.primary_domain == "personal_goals"
+    assert updated.understanding.secondary_domains == []
+
+
+def test_ai_corrects_an_existing_atomic_fact_only_with_new_user_evidence():
+    project = _project()
+    previous_message = _message("user", "The budget is ₹10,000.")
+    current_message = _message(
+        "user", "Correction: my total budget is ₹30,000.", 2
+    ).model_copy(update={"id": uuid4()})
+    previous = BoundedProjectFact(
+        category="budget",
+        classification="confirmed",
+        field_key="budget_limit",
+        detail="Total budget is ₹10,000",
+        evidence=[
+            DiscoveryEvidence(
+                source="conversation_message",
+                message_id=previous_message.id,
+                quote="The budget is ₹10,000.",
+            )
+        ],
+    )
+    draft = AIDiscoveryTurn(
+        response="I have updated the budget constraint.",
+        facts=[
+            {
+                "category": "budget",
+                "classification": "confirmed",
+                "field_key": "budget_limit",
+                "detail": "Total budget is ₹30,000",
+                "evidence_quotes": ["my total budget is ₹30,000"],
+            }
+        ],
+    )
+
+    _, state = build_discovery_update(
+        DiscoveryState(version=1, facts=[previous]),
+        draft,
+        [previous_message],
+        project,
+        current_message.id,
+        current_message.content,
+        2,
+    )
+
+    assert len(state.facts) == 1
+    assert state.facts[0].detail == "Total budget is ₹30,000"
+    assert {evidence.message_id for evidence in state.facts[0].evidence} == {
+        previous_message.id,
+        current_message.id,
+    }
 
 
 def test_mock_provider_never_fabricates_a_discovery_reply():

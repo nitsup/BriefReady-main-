@@ -19,7 +19,8 @@ Tests use the in-process FastAPI test client; they do not start a development se
 
 ## API
 
-- `GET /health` reports service version, provider configuration, and database availability.
+- `GET /health` is a liveness endpoint. It reports process health, feedback-storage mode and availability, Supabase project-storage configuration, and selected AI provider configuration independently. Supabase reachability is not checked here; the legacy `database` field describes feedback storage only.
+- `GET /ready` reports Supabase PostgREST storage reachability only. Its response scope explicitly excludes complete application or feature readiness; it does not check feedback storage, database migrations, required tables or RPCs, RLS policies, Supabase Auth/JWKS, or live AI-provider availability. It makes no AI calls.
 - `POST /api/analyze` analyzes `{"original_text": "...", "preset": "website"}`. Presets: `website`, `mobile_app`, `ui_ux_design`, and `general`.
 - `POST /api/analyze/stream` accepts the same payload and emits Server-Sent Events: `status`, `result`, `done` (or `error`).
 - Authenticated project CRUD and saved analysis runs are scoped under `/api/projects`.
@@ -52,9 +53,16 @@ All settings are optional process environment variables:
 | `CORS_ORIGINS` | unset | Comma-separated explicit frontend origins. `https://<project>.pages.dev` origins are also allowed. |
 | `MAX_REQUEST_CHARACTERS` | `20000` | Maximum analysis input length. |
 
-With no `DATABASE_URL`, feedback uses an in-memory repository (suitable for tests and development only). Set `DATABASE_URL` to Render PostgreSQL for durable production feedback. The feedback table is created idempotently on first database use.
+With no `DATABASE_URL`, feedback uses an in-memory repository (suitable for tests and development only). Set `DATABASE_URL` to Render PostgreSQL for durable production feedback. The feedback table is created idempotently on first database use. `/health` reports feedback storage separately from Supabase project/conversation storage. `/ready` reports only Supabase PostgREST storage reachability; it neither checks feedback storage nor establishes that migrations, tables, RPCs, RLS policies, Auth/JWKS, or AI services are ready.
 
-Project and conversation data use Supabase, not the feedback database. The new migration is `supabase/migrations/20261208205605_create_project_conversations.sql`; it is not applied automatically by the API. Apply it first to an isolated test Supabase project, verify the RLS policies and RPC functions with two authenticated test users, and only then consider the separately approved production migration process. Do not use a production project for migration tests.
+Project and conversation data use Supabase, not the feedback database. Apply migrations in timestamp order to an isolated test Supabase project:
+
+1. `supabase/migrations/20261208094216_create_projects_and_analysis_runs.sql`
+2. `supabase/migrations/20261208205605_create_project_conversations.sql`
+3. `supabase/migrations/20261209001228_add_intelligence_engine.sql`
+4. `supabase/migrations/20261209145500_ai_controlled_project_updates.sql`
+
+The API's metadata approval and turn-persistence paths require the v2 RPC functions from the last migration. Migrations are not applied automatically by the API. Verify RLS policies and RPC behavior with two authenticated test users in the isolated project before considering any separately approved production migration process. Never use a production project for migration tests.
 
 ## Render deployment
 

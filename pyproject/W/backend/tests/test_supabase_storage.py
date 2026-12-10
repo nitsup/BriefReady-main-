@@ -5,10 +5,11 @@ import json
 from uuid import UUID
 
 import httpx
+import pytest
 
 from app.config import Settings
 from app.schemas import DiscoveryState, ProjectCreate
-from app.supabase_storage import SupabaseRepository
+from app.supabase_storage import SupabaseRepository, SupabaseUnavailable
 
 
 def test_supabase_requests_use_original_jwt_per_concurrent_request():
@@ -165,9 +166,70 @@ def test_conversation_turn_rpc_uses_the_caller_jwt_and_versioned_state():
     assert result[1].position == 1
     assert result[2].role == "assistant"
     assert captured["url"].endswith(
-        "/rest/v1/rpc/append_project_conversation_turn"
+        "/rest/v1/rpc/append_project_conversation_turn_v2"
     )
     assert captured["authorization"] == "Bearer user-original-jwt"
     assert captured["body"]["p_expected_version"] == 0
     assert captured["body"]["p_next_state"]["version"] == 1
+    assert captured["body"]["p_generated_title"] is None
     assert not any("owner_id" in key for key in captured["body"])
+
+
+def test_supabase_connectivity_check_is_read_only_and_bounded():
+    captured = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured["method"] = request.method
+        captured["path"] = request.url.path
+        captured["apikey"] = request.headers["apikey"]
+        captured["authorization"] = request.headers.get("authorization")
+        return httpx.Response(200, json={})
+
+    repository = SupabaseRepository(
+        Settings(
+            supabase_url="https://briefready-test.supabase.co",
+            supabase_anon_key="public-anon-key",
+        ),
+        transport_factory=lambda: httpx.MockTransport(handler),
+    )
+
+    asyncio.run(repository.check_connectivity())
+
+    assert captured == {
+        "method": "GET",
+        "path": "/rest/v1/",
+        "apikey": "public-anon-key",
+        "authorization": None,
+    }
+
+
+def test_supabase_connectivity_check_reports_non_success_response():
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503)
+
+    repository = SupabaseRepository(
+        Settings(
+            supabase_url="https://briefready-test.supabase.co",
+            supabase_anon_key="public-anon-key",
+        ),
+        transport_factory=lambda: httpx.MockTransport(handler),
+    )
+
+    with pytest.raises(SupabaseUnavailable):
+        asyncio.run(repository.check_connectivity())
+
+
+def test_supabase_connectivity_check_maps_network_errors():
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    repository = SupabaseRepository(
+        Settings(
+            supabase_url="https://briefready-test.supabase.co",
+            supabase_anon_key="public-anon-key",
+        ),
+        transport_factory=lambda: httpx.MockTransport(handler),
+    )
+
+    with pytest.raises(SupabaseUnavailable):
+        asyncio.run(repository.check_connectivity())
