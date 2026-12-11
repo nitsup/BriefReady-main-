@@ -132,6 +132,10 @@ PostgreSQL database. Plans are generated against a specific conversation version
 subsequent discovery changes can produce a new revision without overwriting the
 prior plan. Provider usage metadata is stored when returned by the provider.
 
+The E2 `app.intelligence` package currently provides an isolated provider
+contract and deterministic mock for focused tests. Existing routes do not use
+this gateway; the mock response is explicitly marked and is not model output.
+
 ## Round 2 architecture notes
 
 - Pydantic v2 request/response models reject unknown fields and validate email, enums, lengths, and identifiers.
