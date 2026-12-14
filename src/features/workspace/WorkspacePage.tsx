@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useAuthSession } from "../../app/AuthSession";
 import { Button, ButtonLink } from "../../components/ui/Button";
@@ -7,11 +7,11 @@ import { Icon } from "../../components/ui/Icon";
 import { Notice } from "../../components/ui/Notice";
 import type { AnalyzeResponse } from "../../types/analysis";
 import {
-  getProject,
   listAnalysisRuns,
   type AnalysisRun,
   type Project,
 } from "../../services/projects";
+import { getE2Project } from "../../services/e2";
 import { ApiError } from "../../services/api";
 import { AssistantPanel } from "./AssistantPanel";
 import { DeliverablesChecklist } from "./DeliverablesChecklist";
@@ -19,6 +19,9 @@ import { DraftBrief } from "./DraftBrief";
 import { MissingInformationPanel } from "./MissingInformationPanel";
 import { RequirementsPanel } from "./RequirementsPanel";
 import { SuggestionsPanel } from "./SuggestionsPanel";
+import { CanonicalStatePanel } from "./CanonicalStatePanel";
+import { ProjectConversations } from "./ProjectConversations";
+import { ProposalReviewPanel } from "./ProposalReviewPanel";
 
 function WorkspaceEmptyState({ projectId = "" }: { projectId?: string }) {
   return (
@@ -148,9 +151,19 @@ export function WorkspacePage() {
   const [runs, setRuns] = useState<AnalysisRun[]>([]);
   const [selectedRunId, setSelectedRunId] = useState("");
   const [isLoading, setIsLoading] = useState(true);
+  const [isLoadingAnalysis, setIsLoadingAnalysis] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [reloadCounter, setReloadCounter] = useState(0);
+  const [stateReloadKey, setStateReloadKey] = useState(0);
+  const [stateVersion, setStateVersion] = useState<number | null>(null);
   const selectedRun = runs.find((run) => run.id === selectedRunId) ?? runs[0];
+  const handleStateVersionChange = useCallback((version: number | null) => {
+    setStateVersion(version);
+  }, []);
+  const refreshState = useCallback(() => {
+    setStateReloadKey((count) => count + 1);
+  }, []);
 
   useEffect(() => {
     const accessToken = session?.access_token;
@@ -164,16 +177,14 @@ export function WorkspacePage() {
     setProject(null);
     setRuns([]);
     setSelectedRunId("");
+    setStateVersion(null);
     setError(null);
-    void Promise.all([
-      getProject(accessToken, userId, projectId),
-      listAnalysisRuns(accessToken, userId, projectId),
-    ])
-      .then(([projectRecord, analysisRuns]) => {
+    setAnalysisError(null);
+    setIsLoadingAnalysis(true);
+    void getE2Project(accessToken, userId, projectId)
+      .then((projectRecord) => {
         if (active) {
           setProject(projectRecord);
-          setRuns(analysisRuns);
-          setSelectedRunId(analysisRuns[0]?.id ?? "");
         }
       })
       .catch((caughtError: unknown) => {
@@ -190,6 +201,27 @@ export function WorkspacePage() {
           setIsLoading(false);
         }
       });
+    void listAnalysisRuns(accessToken, userId, projectId)
+      .then((analysisRuns) => {
+        if (active) {
+          setRuns(analysisRuns);
+          setSelectedRunId(analysisRuns[0]?.id ?? "");
+        }
+      })
+      .catch((caughtError: unknown) => {
+        if (active) {
+          setAnalysisError(
+            caughtError instanceof ApiError || caughtError instanceof Error
+              ? caughtError.message
+              : "Saved analysis history could not be loaded.",
+          );
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setIsLoadingAnalysis(false);
+        }
+      });
 
     return () => {
       active = false;
@@ -200,7 +232,7 @@ export function WorkspacePage() {
     return (
       <Card className="mx-auto max-w-2xl p-8 text-center">
         <p className="text-sm text-slate-600" role="status">
-          Loading project and saved analyses…
+          Loading project…
         </p>
       </Card>
     );
@@ -285,11 +317,59 @@ export function WorkspacePage() {
         </div>
       )}
 
-      {runs.length === 0 ? (
-        <WorkspaceEmptyState projectId={project.id} />
-      ) : (
-        <AnalysisWorkspace analysis={selectedRun?.result} />
-      )}
+      <div className="space-y-5">
+        <CanonicalStatePanel
+          accessToken={session?.access_token ?? ""}
+          onVersionChange={handleStateVersionChange}
+          projectId={project.id}
+          reloadKey={stateReloadKey}
+          userId={session?.user.id ?? ""}
+        />
+        <div className="grid items-start gap-5 xl:grid-cols-2">
+          <ProjectConversations
+            accessToken={session?.access_token ?? ""}
+            projectId={project.id}
+            stateVersion={stateVersion}
+            userId={session?.user.id ?? ""}
+          />
+          <ProposalReviewPanel
+            accessToken={session?.access_token ?? ""}
+            onStateChanged={refreshState}
+            projectId={project.id}
+            stateVersion={stateVersion}
+            userId={session?.user.id ?? ""}
+          />
+        </div>
+      </div>
+
+      <section aria-label="Saved analysis history" className="mt-8">
+        <h2 className="mb-4 text-lg font-semibold text-slate-950">
+          Saved analyses
+        </h2>
+        {isLoadingAnalysis ? (
+          <Card className="p-6 text-sm text-slate-600">
+            <p role="status">Loading saved analysis history…</p>
+          </Card>
+        ) : analysisError ? (
+          <Card className="p-6">
+            <p className="text-sm text-rose-800" role="alert">
+              Saved analysis history is unavailable: {analysisError}
+            </p>
+            <Button
+              className="mt-4"
+              onClick={() => setReloadCounter((count) => count + 1)}
+              type="button"
+              variant="secondary"
+            >
+              Retry analysis history
+            </Button>
+          </Card>
+        ) : runs.length === 0 ? (
+          <WorkspaceEmptyState projectId={project.id} />
+        ) : (
+          <AnalysisWorkspace analysis={selectedRun?.result} />
+        )}
+      </section>
     </div>
   );
 }

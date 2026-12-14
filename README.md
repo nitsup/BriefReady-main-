@@ -53,9 +53,9 @@ Cloudflare Pages environment settings for deployment:
 VITE_API_BASE_URL=https://your-backend-host
 ```
 
-`VITE_API_BASE_URL` is used by the project and analysis services. The browser
-sends the documented authenticated project and analysis-run requests. A saved
-analysis is requested from `POST /api/projects/{project_id}/analysis-runs`; the
+`VITE_API_BASE_URL` is used by the project, analysis, and E2 services. The
+browser sends authenticated requests with the current Supabase access token.
+Saved analysis remains on `POST /api/projects/{project_id}/analysis-runs`; the
 backend returns the completed result rather than incremental generated text.
 
 `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` configure Supabase Auth in the
@@ -111,14 +111,29 @@ persistent feedback storage.
 - Private project and analysis-run requests use the current Supabase access
   token as a bearer token. Ownership enforcement remains in the backend and
   database policies; the frontend does not accept or set project owner IDs.
-- Projects can be listed, created, retrieved, updated, and deleted. Analysis
-  runs are persisted under a project and are reloaded when its workspace opens.
+- E2 project listing, creation, and retrieval use `/api/v2/projects`; listing
+  handles the paginated response and creation sends a retry-safe
+  `client_request_id`. Existing project update/delete actions and saved
+  analysis history continue to use the legacy `/api/projects` routes.
+- The project workspace reads the E2 canonical state, conversation history,
+  task status/events, and proposals. Proposal decisions are submitted with the
+  current state version and the proposal digest.
+- E2 message submission persists a user message and queues a task; it does not
+  produce an assistant reply. AI proposal generation, document processing,
+  research, and background execution are not presented as working features.
+- E2 database provisioning, HMAC configuration, worker connectivity, and
+  authenticated runtime behavior have not been independently verified by this
+  frontend project. The backend API documentation currently records these
+  prerequisites as unverified. Do not treat a frontend build or mocked test as
+  evidence of live integration.
 - The workspace displays confirmed source quotes, unclear wording, missing
   information, the draft brief, deliverables checklist, and client questions
   returned by the backend.
 - The frontend does not simulate persistence or fabricate analysis data.
-  Production use requires the backend authentication/project endpoints and
-  database migration to be deployed and configured separately. No production
-  backend or database changes are made by this frontend project.
-- Suggestion approval, conflicts, assumptions, and conversational replies
-  remain outside the implemented API contract.
+  Production use requires the relevant backend endpoints and database
+  migrations to be deployed and configured separately. No production backend
+  or database changes are made by this frontend project.
+- No isolated E2 staging deployment is configured in this repository. A
+  staging deployment must use a separate frontend/API configuration and the
+  dedicated E2 development Supabase project; never place backend secrets in
+  `VITE_*` variables.

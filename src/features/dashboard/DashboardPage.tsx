@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { useAuthSession } from "../../app/AuthSession";
 import { Button, ButtonLink } from "../../components/ui/Button";
@@ -7,11 +7,15 @@ import { Dialog } from "../../components/ui/Dialog";
 import { FormField, inputStyles } from "../../components/ui/FormField";
 import { Icon } from "../../components/ui/Icon";
 import {
-  createProject,
+  createE2Project,
+  createE2RequestId,
+  listE2Projects,
+} from "../../services/e2";
+import {
   deleteProject,
-  listProjects,
   updateProject,
   type Project,
+  type ProjectCreate,
   type ProjectStatus,
 } from "../../services/projects";
 import { ApiError } from "../../services/api";
@@ -45,6 +49,7 @@ export function DashboardPage() {
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [status, setStatus] = useState<ProjectStatus>("draft");
+  const createRequest = useRef<{ fingerprint: string; id: string } | null>(null);
 
   useEffect(() => {
     const accessToken = session?.access_token;
@@ -57,7 +62,7 @@ export function DashboardPage() {
     setIsLoading(true);
     setProjects([]);
     setLoadError(null);
-    void listProjects(accessToken, userId)
+    void listE2Projects(accessToken, userId)
       .then((items) => {
         if (active) {
           setProjects(items);
@@ -85,6 +90,7 @@ export function DashboardPage() {
     setTitle("");
     setDescription("");
     setStatus("draft");
+    createRequest.current = null;
     setError(null);
     setDialogMode("create");
   }
@@ -122,11 +128,25 @@ export function DashboardPage() {
     setError(null);
     try {
       if (dialogMode === "create") {
-        const project = await createProject(accessToken, userId, {
+        const payload: ProjectCreate = {
           title: title.trim(),
           description: description.trim(),
           status,
-        });
+        };
+        const fingerprint = JSON.stringify(payload);
+        if (createRequest.current?.fingerprint !== fingerprint) {
+          createRequest.current = {
+            fingerprint,
+            id: createE2RequestId(),
+          };
+        }
+        const project = await createE2Project(
+          accessToken,
+          userId,
+          payload,
+          createRequest.current.id,
+        );
+        createRequest.current = null;
         setProjects((current) => [project, ...current]);
         setDialogMode(null);
         navigate(`/projects/${encodeURIComponent(project.id)}`);
@@ -181,8 +201,9 @@ export function DashboardPage() {
             Your projects
           </h1>
           <p className="mt-3 max-w-xl text-sm leading-6 text-slate-600">
-            Keep project descriptions and their saved analyses together. AI
-            results remain reviewable and do not silently become confirmed scope.
+            Keep project descriptions, canonical state, conversations, and saved
+            analyses together. Suggestions remain separate until explicitly
+            approved.
           </p>
         </div>
         <Button
@@ -248,7 +269,8 @@ export function DashboardPage() {
               Start with your first project
             </h3>
             <p className="mx-auto mt-2 max-w-md text-sm leading-6 text-slate-600">
-              Create a project to save its description and future analysis runs.
+              Create a project to save its description, canonical state, and
+              conversations.
             </p>
             <Button className="mt-5" onClick={openCreateDialog} type="button">
               Create project

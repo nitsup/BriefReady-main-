@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -7,10 +7,17 @@ import type { AnalyzeResponse } from "../../types/analysis";
 import { AccountSettingsPage } from "../settings/AccountSettingsPage";
 import { AnalysisWorkspace, WorkspacePage } from "./WorkspacePage";
 import {
-  getProject,
   listAnalysisRuns,
   type AnalysisRun,
+  type Project,
 } from "../../services/projects";
+import {
+  getE2Project,
+  getE2ProjectState,
+  listE2Conversations,
+  listE2Messages,
+  listE2Proposals,
+} from "../../services/e2";
 
 vi.mock("../../app/AuthSession", () => ({
   useAuthSession: () => ({
@@ -22,8 +29,21 @@ vi.mock("../../app/AuthSession", () => ({
 }));
 
 vi.mock("../../services/projects", () => ({
-  getProject: vi.fn(),
   listAnalysisRuns: vi.fn(),
+}));
+
+vi.mock("../../services/e2", () => ({
+  getE2Project: vi.fn(),
+  getE2ProjectState: vi.fn(),
+  listE2Conversations: vi.fn(),
+  listE2Messages: vi.fn(),
+  listE2Proposals: vi.fn(),
+  createE2Conversation: vi.fn(),
+  createE2RequestId: vi.fn(),
+  submitE2Message: vi.fn(),
+  getE2Task: vi.fn(),
+  listE2TaskEvents: vi.fn(),
+  decideE2Proposal: vi.fn(),
 }));
 
 const response: AnalyzeResponse = {
@@ -76,6 +96,42 @@ const response: AnalyzeResponse = {
     },
   ],
 };
+
+const project: Project & {
+  project_type: "website_development";
+  custom_project_type: null;
+} = {
+  id: "project-1",
+  owner_id: "user-1",
+  title: "Website",
+  description: "A website project",
+  status: "draft",
+  project_type: "website_development",
+  custom_project_type: null,
+  created_at: "2026-01-01T00:00:00Z",
+  updated_at: "2026-01-01T00:00:00Z",
+};
+
+const emptyState = {
+  project_id: "project-1",
+  version: 0,
+  schema_version: 1 as const,
+  facts: [],
+  questions: [],
+  conflicts: [],
+  recommendations: [],
+  decisions: [],
+};
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.mocked(getE2Project).mockResolvedValue(project);
+  vi.mocked(listAnalysisRuns).mockResolvedValue([]);
+  vi.mocked(getE2ProjectState).mockResolvedValue(emptyState);
+  vi.mocked(listE2Conversations).mockResolvedValue([]);
+  vi.mocked(listE2Messages).mockResolvedValue([]);
+  vi.mocked(listE2Proposals).mockResolvedValue([]);
+});
 
 describe("AnalysisWorkspace", () => {
   it("renders the analysis response fields and source verification", () => {
@@ -148,16 +204,6 @@ describe("AnalysisWorkspace", () => {
   });
 
   it("loads saved project history and offers analysis when the project is empty", async () => {
-    vi.mocked(getProject).mockResolvedValue({
-      id: "project-1",
-      owner_id: "user-1",
-      title: "Website",
-      description: "A website project",
-      status: "draft",
-      created_at: "2026-01-01T00:00:00Z",
-      updated_at: "2026-01-01T00:00:00Z",
-    });
-    vi.mocked(listAnalysisRuns).mockResolvedValue([]);
     render(
       <MemoryRouter initialEntries={["/projects/project-1"]}>
         <Routes>
@@ -177,9 +223,13 @@ describe("AnalysisWorkspace", () => {
       "/new?projectId=project-1",
     );
     await waitFor(() => {
-      expect(getProject).toHaveBeenCalledWith("test-user-jwt", "user-1", "project-1");
+      expect(getE2Project).toHaveBeenCalledWith("test-user-jwt", "user-1", "project-1");
       expect(listAnalysisRuns).toHaveBeenCalledWith("test-user-jwt", "user-1", "project-1");
     });
+    expect(await screen.findByText("No canonical facts, questions, conflicts, recommendations, or decisions have been recorded yet."))
+      .toBeInTheDocument();
+    expect(await screen.findByText("No proposals are available to review. AI-generated proposals are not enabled by the current backend."))
+      .toBeInTheDocument();
   });
 
   it("re-fetches persisted analysis history after remounting the project route", async () => {
@@ -191,15 +241,6 @@ describe("AnalysisWorkspace", () => {
       result: response,
       created_at: "2026-01-02T10:00:00Z",
     };
-    vi.mocked(getProject).mockResolvedValue({
-      id: "project-1",
-      owner_id: "user-1",
-      title: "Website",
-      description: "A website project",
-      status: "draft",
-      created_at: "2026-01-01T00:00:00Z",
-      updated_at: "2026-01-01T00:00:00Z",
-    });
     vi.mocked(listAnalysisRuns).mockResolvedValue([savedRun]);
 
     const page = render(
@@ -223,12 +264,12 @@ describe("AnalysisWorkspace", () => {
       </MemoryRouter>,
     );
     expect(await screen.findByText(response.original_text)).toBeInTheDocument();
-    expect(getProject).toHaveBeenCalledTimes(2);
+    expect(getE2Project).toHaveBeenCalledTimes(2);
     expect(listAnalysisRuns).toHaveBeenCalledTimes(2);
   });
 
   it("does not invent a project when the owner-scoped API returns not found", async () => {
-    vi.mocked(getProject).mockRejectedValue(new Error("Project not found."));
+    vi.mocked(getE2Project).mockRejectedValue(new Error("Project not found."));
     vi.mocked(listAnalysisRuns).mockResolvedValue([]);
 
     render(
@@ -246,18 +287,9 @@ describe("AnalysisWorkspace", () => {
 
   it("retries loading a project after a temporary request failure", async () => {
     const user = userEvent.setup();
-    vi.mocked(getProject)
+    vi.mocked(getE2Project)
       .mockRejectedValueOnce(new Error("Project storage is unavailable."))
-      .mockResolvedValueOnce({
-        id: "project-1",
-        owner_id: "user-1",
-        title: "Website",
-        description: "A website project",
-        status: "draft",
-        created_at: "2026-01-01T00:00:00Z",
-        updated_at: "2026-01-01T00:00:00Z",
-      });
-    vi.mocked(listAnalysisRuns).mockResolvedValue([]);
+      .mockResolvedValueOnce(project);
 
     render(
       <MemoryRouter initialEntries={["/projects/project-1"]}>
@@ -271,6 +303,6 @@ describe("AnalysisWorkspace", () => {
     );
 
     expect(await screen.findByRole("heading", { name: "Website" })).toBeInTheDocument();
-    expect(getProject).toHaveBeenCalledTimes(2);
+    expect(getE2Project).toHaveBeenCalledTimes(2);
   });
 });
