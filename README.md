@@ -1,158 +1,105 @@
-# Brief Ready
+Brief Ready
 
-Brief Ready turns unstructured project ideas into structured project briefs.
-Our product identity is: **From scattered thoughts to structured projects.**
+From scattered thoughts to structured projects.
 
-This repository contains the React, TypeScript, Vite, and Tailwind CSS frontend.
+Live App: https://briefready.webraiser.co.in
 
-## Frontend setup
+Brief Ready turns unstructured project ideas and raw client messages into structured project briefs while enforcing a Zero-Assumption Rule. Quote-backed user-stated facts are separated from uncertainties, assumptions, conflicts, and AI suggestions, while missing decisions remain explicitly marked as To be confirmed.
 
-Requirements:
+Current Status & Implementation Notes
 
-- Node.js 20.19+ or 22.12+
-- npm
+To give reviewers and users a transparent view of our final submission build:
 
-Install and run locally:
+AI Engine & Backend Wiring: Core AI engine hardening and backend structures are in place across E1_13 and E2_14—including tolerant JSON extraction, Pydantic schema validation, a single controlled retry using sanitized error feedback (field paths and error categories rather than raw invalid values), whitespace-normalized quote verification, and versioned discovery/plan endpoints. However, the AI engine still carries a meaningful risk of failing or hitting edge-case errors—we are actively completing the live route wiring between the backend and frontend, and live model or routing calls can still fail on real inputs.
 
-```bash
+Live Deployment & Post-Submission Updates: We will not be able to push further updates to the live website after the deadline. The state of the live deployment and integration at submission represents our final submitted build.
+
+Three-Improvement Roadmap: Our planned improvements span three core areas: AI engine hardening, direct file and document review, and user personalization with saved preferences. Developing and hardening the AI engine consumed the majority of our available time, leaving direct multi-format file review (.txt foundation tested offline; .pdf/.docx deferred) and deeper user personalization unfinished by the deadline. We still intend to explore work across all three areas when time permits, without committing to post-deadline updates on the live deployment.
+
+Product Capabilities & Architecture
+
+Brief Ready is maintained across separate frontend (frontend-dev) and backend (e2_14 / backend-dev) repositories and worktrees:
+
+Frontend (React, TypeScript, Vite, Tailwind CSS v4, React Router): Deployed on Cloudflare Pages with Supabase Auth (email/password registration, email verification, Google OAuth, password recovery, session persistence) and Cloudflare Turnstile bot protection.
+
+Backend (Python, FastAPI, Pydantic): Backed by Supabase PostgreSQL (Row-Level Security and JWT bearer authentication), Supabase Storage (private document store foundation with a 10 MiB cap design), and an Adaption provider abstraction and task-based model gateway.
+
+Project Discovery & Plans:
+
+Supports 24 grouped project types plus a custom type alongside quick-analysis presets (website, mobile_app, ui_ux_design, general).
+
+Persists multi-turn project discovery conversations (/api/projects/{project_id}/conversations) with client idempotency keys, atomic message/state writes, explicit suggestion approval/rejection (/suggestions/{suggestion_id}), and immutable, version-linked project plans (/api/projects/{project_id}/plans).
+
+Separates confirmed source quotes, unclear wording, missing information, deliverables checklists, and client questions formatted for Email or WhatsApp/Chat.
+
+Local Development Setup
+
+1. Frontend Setup
+
+Requirements: Node.js 20.19+ or 22.12+ and npm.
+
+cd "D:\PY Projects\W\briefready"
 npm install
 npm run dev
-```
+# Serves at http://localhost:5173
 
-For local backend and authentication integration, create `.env.local` (it is
-ignored by Git) with the public configuration names below:
 
-```text
+Additional frontend scripts:
+
+npm run build      # Create production bundle
+npm run typecheck  # Run TypeScript type check
+npm test           # Run frontend test suite
+
+
+Create .env.local in the frontend root (leave .env untouched):
+
 VITE_API_BASE_URL=http://127.0.0.1:8000
-VITE_SUPABASE_URL=
-VITE_SUPABASE_ANON_KEY=
-VITE_TURNSTILE_SITE_KEY=
-```
+VITE_SUPABASE_URL=your_supabase_project_url
+VITE_SUPABASE_ANON_KEY=your_supabase_anon_key
+VITE_TURNSTILE_SITE_KEY=your_cloudflare_turnstile_site_key
 
-The existing `.env` is not needed for this setting and should be left untouched.
-Start the backend separately; Vite serves the frontend at `http://localhost:5173`.
 
-Create a production build:
+Auth Redirect URLs (Supabase Dashboard): Configure /auth/callback and /reset-password for both http://localhost:5173 and https://briefready.webraiser.co.in.
 
-```bash
-npm run build
-```
+Turnstile & Key Safety: Configure the Turnstile secret only in the Supabase Dashboard (allowing localhost and briefready.webraiser.co.in). Never place service-role keys, admin credentials, or secrets in VITE_* variables.
 
-Run the TypeScript check:
+2. Backend Setup
 
-```bash
-npm run typecheck
-```
+The backend settings read process environment variables directly (env_file=None) and do not auto-load .env files.
 
-Run frontend tests:
+cd "D:\PY Projects\W\briefready-backend-e2_14\pyproject\W\backend"
+python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+# API: http://127.0.0.1:8000 | Docs: http://127.0.0.1:8000/docs
 
-```bash
-npm test
-```
 
-## Environment variables
+Set required environment variables in your terminal before starting the server:
 
-Set the public backend base URL in `.env.local` for local development or in the
-Cloudflare Pages environment settings for deployment:
+SUPABASE_URL
+SUPABASE_ANON_KEY
+SUPABASE_JWT_AUDIENCE
+AI_PROVIDER
+ADAPTION_API_KEY
+ADAPTION_MODEL
+ADAPTION_TIMEOUT_SECONDS
+CORS_ORIGINS=http://localhost:5173
+ADMIN_API_KEY
+DATABASE_URL
+E2_IP_HASH_SECRET
+E2_WORKER_DATABASE_URL
 
-```bash
-VITE_API_BASE_URL=https://your-backend-host
-```
 
-`VITE_API_BASE_URL` is used by the project, analysis, and conversation services.
-The browser sends authenticated project, analysis-run, and project-conversation
-requests. A saved analysis is requested from
-`POST /api/projects/{project_id}/analysis-runs`; the backend returns the
-completed result rather than incremental generated text.
+(Note: When unconfigured, the legacy backend defaults to deterministic mock analysis and in-memory feedback; live AI analysis requires configuring the Adaption provider credentials. E2_WORKER_DATABASE_URL is reserved for deferred worker execution.)
 
-Project discovery uses `POST /api/projects/{project_id}/conversations` and
-`GET /api/projects/{project_id}/conversations`, retrieves a selected conversation
-with `GET /api/projects/{project_id}/conversations/{conversation_id}`, and
-submits turns to its `/messages` route. Suggestions are explicitly approved or
-rejected through the conversation's `/suggestions/{suggestion_id}` route. Each message includes a client
-idempotency key and the expected discovery-state version. The backend persists
-user/assistant messages and state atomically; failed AI requests are reported
-and are not represented as saved replies.
+Disclosures & Limitations
 
-The project workspace supports 24 grouped project types, including a custom
-type. Discovery displays domain understanding, evidence-backed facts,
-uncertainties, and pending suggestions separately. Project plans are generated
-from the selected conversation with `POST /api/projects/{project_id}/plans`;
-`GET /api/projects/{project_id}/plans` restores plan history. Plans are clearly
-marked provisional or ready for review and remain separate from confirmed
-project facts.
+Third-Party Services & Data: Submitted text is processed through an external AI provider via our Adaption integration, alongside Supabase (Auth, PostgreSQL, Storage) and Cloudflare (Pages, DNS, Turnstile). Avoid submitting sensitive credentials or regulated personal data.
 
-`VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` configure Supabase Auth in the
-browser. The anon/publishable key is public by design; never use a service-role
-key. Configure email confirmation, the Google provider, and these allowed
-redirect URLs in Supabase Auth:
+Output Reliability & Human Review: Model responses can fail, misclassify statements, or miss edge cases—especially while backend-to-frontend routing is being finalized. Always review generated briefs, plans, checklists, and client questions before sharing them externally.
 
-- `http://localhost:5173/auth/callback`
-- `http://localhost:5173/reset-password`
-- `https://briefready.webraiser.co.in/auth/callback`
-- `https://briefready.webraiser.co.in/reset-password`
+Account Deletion: Self-service account deletion is not exposed directly in the browser; user removal requires a backend cascade operation with explicit confirmation.
 
-Configure the Google OAuth client and allowed callback URL in the Google
-provider settings. The redirect URL registered with Google is Supabase's
-provider callback URL shown in the Supabase dashboard, not the frontend URL.
+Team
 
-`VITE_TURNSTILE_SITE_KEY` is the public Cloudflare Turnstile sitekey. Enable
-Turnstile CAPTCHA in Supabase Auth and configure its secret only in the
-Supabase dashboard. Allow `localhost` and `briefready.webraiser.co.in` in the
-Turnstile widget. The Turnstile secret must never be placed in frontend
-configuration.
+Shubham Sahu — Product, Research, QA & Documentation
 
-Never put secrets, admin credentials, or privileged keys in `VITE_*` variables:
-frontend environment values are public in the built client.
-
-Account deletion is not available in the frontend. It requires a backend
-operation that removes the authenticated user and their owned data with
-explicit confirmation and defined cascade behavior; never delete the auth
-identity directly from the browser.
-
-## Local backend integration
-
-The backend is maintained in the separate `backend-dev` worktree at
-`D:\PY Projects\W\briefready-backend\pyproject\W\backend`. Its settings read
-process environment variables and do not load `.env` files. Set
-`CORS_ORIGINS=http://localhost:5173` in the backend terminal before starting it.
-See the backend README for its Windows setup, provider configuration, and
-PowerShell start command.
-
-The backend defaults to deterministic mock analysis and in-memory feedback when
-not configured. For live AI analysis, explicitly configure the Adaption provider
-and its backend-only credentials; provider errors must be resolved rather than
-silently switching to deterministic output. A database URL is only needed for
-persistent feedback storage.
-
-## Current product scope
-
-- Project creation offers 24 project types and supports a custom type; the
-  existing analysis form retains its compatible preset (`website`,
-  `mobile_app`, `ui_ux_design`, or `general`).
-- Supabase Auth provides email/password registration and login, email
-  verification, Google OAuth, password recovery, persistent session
-  restoration, and logout.
-- Private project and analysis-run requests use the current Supabase access
-  token as a bearer token. Ownership enforcement remains in the backend and
-  database policies; the frontend does not accept or set project owner IDs.
-- Projects can be listed, created, retrieved, updated, and deleted. Analysis
-  runs are persisted under a project and are reloaded when its workspace opens.
-- Project discovery conversations can be created, switched, renamed, archived,
-  restored, and continued after refresh. Their ordered messages and versioned
-  state are persisted by the backend.
-- Discovery state separates quote-backed user-stated facts, unresolved
-  questions, assumptions, conflicts, and AI suggestions. Suggestions remain
-  pending until the user explicitly approves or rejects them.
-- Discovery presents AI-understood domains and project goals, with inferred
-  details and suggested type corrections visibly distinguished from confirmed
-  facts.
-- Plans support domain-shaped sections, ordered milestones and tasks, explicit
-  provisional status, and immutable revisions tied to discovery versions.
-- The workspace displays confirmed source quotes, unclear wording, missing
-  information, the draft brief, deliverables checklist, and client questions
-  returned by the backend.
-- The frontend does not simulate persistence or fabricate analysis data.
-  Production use requires the backend conversation/plan endpoints and the
-  intelligence-engine migration to be deployed and configured separately. No
-  production backend or database changes are made by this frontend project.
+Akshat Sharma — Lead Developer & Architecture
