@@ -1,6 +1,7 @@
 """Environment-backed configuration with safe defaults and no dotenv dependency."""
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import AnyHttpUrl, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -21,6 +22,10 @@ class Settings(BaseSettings):
     supabase_url: AnyHttpUrl | None = None
     supabase_anon_key: SecretStr | None = None
     supabase_jwt_audience: str = "authenticated"
+    e2_ip_hash_secret: SecretStr | None = None
+    e2_worker_database_url: SecretStr | None = None
+    e2_document_bucket: Literal["briefready-e2-documents"] = "briefready-e2-documents"
+    e2_document_max_bytes: int = Field(default=10_485_760, ge=1, le=10_485_760)
     admin_api_key: str = "briefready-dev-admin"
     ai_provider: str = "mock"
     adaption_api_key: str | None = None

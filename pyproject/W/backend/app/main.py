@@ -1,13 +1,15 @@
 """FastAPI application entry point for BriefReady."""
 
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 from datetime import datetime, timezone
 from collections.abc import AsyncIterator
 from uuid import UUID, uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
@@ -45,6 +47,33 @@ from app.schemas import (
     PlanSection,
     SuggestionDecisionRequest,
 )
+from app.intelligence.interaction_contracts import (
+    E2ConversationCreateRequest,
+    E2ConversationPage,
+    E2ConversationRecord,
+    E2DocumentBlockPage,
+    E2DocumentCompletionResponse,
+    E2DocumentPage,
+    E2DocumentRecord,
+    E2DocumentUploadRequest,
+    E2DocumentUploadResponse,
+    E2MemoryCreateRequest,
+    E2MemoryPage,
+    E2MemoryRecord,
+    E2MessagePage,
+    E2MessageRecord,
+    E2MessageSubmissionResponse,
+    E2MessageSubmitRequest,
+    E2ResearchCreateRequest,
+    E2ResearchPage,
+    E2ResearchRecord,
+    E2TaskEventPage,
+    E2TaskPage,
+    E2TaskRecord,
+    E2TaskSubmitRequest,
+    E2TaskSubmissionResponse,
+    E2UsageStatus,
+)
 from app.services.ai_provider import (
     AIProviderError,
     AIProviderRateLimitError,
@@ -62,11 +91,38 @@ from app.storage import (
 from app.supabase_storage import (
     ConversationConflict,
     ConversationNotFound,
+    E2IdempotencyConflict,
+    E2InteractionInvalidRequest,
+    E2PaidExecutionDisabled,
+    E2ProposalConflict,
+    E2RateLimited,
+    E2ResourceNotFound,
+    E2StateVersionConflict,
+    E2TaskConflict,
     SupabaseRepository,
+    SupabaseInvalidRequest,
     SupabaseTokenRejected,
     SupabaseUnavailable,
     PlanConflict,
     PlanNotFound,
+)
+from app.intelligence.api_contracts import (
+    E2ErrorResponse,
+    E2ProjectCreateRequest,
+    ProjectPage,
+    ProposalCreateRequest,
+    ProposalDecisionRequest,
+    ProposalDecisionResponse,
+    ProposalPage,
+    ProposalResource,
+    StateChangePage,
+    StatePatchRequest,
+)
+from app.intelligence.state import ProjectStateView, StatePatch, StatePatchProposal
+from app.intelligence.state_engine import (
+    StateOperationConflict,
+    StateVersionConflict,
+    apply_state_patch,
 )
 
 logger = logging.getLogger("briefready")
@@ -142,7 +198,10 @@ async def validation_exception_handler(request: Request, exc: ValidationError) -
     """Map internal schema validation failures to a structured 422 response."""
     return JSONResponse(
         status_code=422,
-        content={"error": "validation_error", "detail": exc.errors(include_url=False)},
+        content={
+            "error": "validation_error",
+            "detail": json.dumps(exc.errors(include_url=False), default=str),
+        },
     )
 
 
@@ -1082,3 +1141,1161 @@ async def update_feedback(
     if record is None:
         raise HTTPException(status_code=404, detail="Feedback item not found.")
     return record
+
+
+def _e2_error_response(exc: Exception) -> JSONResponse:
+    """Map known E2 failures to stable, non-sensitive HTTP error envelopes."""
+    if isinstance(exc, E2RateLimited):
+        return JSONResponse(
+            status_code=429,
+            content=E2ErrorResponse(
+                error="rate_limited",
+                detail="The E2 request rate limit was reached.",
+            ).model_dump(exclude_none=True),
+            headers={"Retry-After": str(exc.retry_after)},
+        )
+    if isinstance(exc, E2PaidExecutionDisabled):
+        return JSONResponse(
+            status_code=503,
+            content=E2ErrorResponse(
+                error="paid_execution_disabled",
+                detail="Paid provider execution is disabled by the approved zero budgets.",
+            ).model_dump(exclude_none=True),
+        )
+    if isinstance(exc, E2TaskConflict):
+        return JSONResponse(
+            status_code=409,
+            content=E2ErrorResponse(
+                error="task_conflict",
+                detail="The task cannot transition from its current state.",
+            ).model_dump(exclude_none=True),
+        )
+    if isinstance(exc, E2InteractionInvalidRequest):
+        return JSONResponse(
+            status_code=422,
+            content=E2ErrorResponse(
+                error="invalid_request",
+                detail="The E2 interaction request failed validation.",
+            ).model_dump(exclude_none=True),
+        )
+    if isinstance(exc, E2ResourceNotFound):
+        return JSONResponse(
+            status_code=404,
+            content=E2ErrorResponse(
+                error="not_found",
+                detail="The requested E2 resource was not found.",
+            ).model_dump(exclude_none=True),
+        )
+    if isinstance(exc, E2StateVersionConflict):
+        return JSONResponse(
+            status_code=409,
+            content=E2ErrorResponse(
+                error="state_version_conflict",
+                detail="Project state changed; reload before applying.",
+                current_state_version=exc.current_version,
+            ).model_dump(exclude_none=True),
+        )
+    if isinstance(exc, E2IdempotencyConflict):
+        return JSONResponse(
+            status_code=409,
+            content=E2ErrorResponse(
+                error="idempotency_conflict",
+                detail="The idempotency key was already used for different content.",
+            ).model_dump(exclude_none=True),
+        )
+    if isinstance(exc, E2ProposalConflict):
+        return JSONResponse(
+            status_code=409,
+            content=E2ErrorResponse(
+                error="proposal_conflict",
+                detail="The proposal changed or has already been decided.",
+            ).model_dump(exclude_none=True),
+        )
+    if isinstance(exc, StateOperationConflict):
+        return JSONResponse(
+            status_code=422,
+            content=E2ErrorResponse(
+                error="invalid_state_operation",
+                detail=str(exc),
+            ).model_dump(exclude_none=True),
+        )
+    if isinstance(exc, (SupabaseInvalidRequest, ValidationError)):
+        return JSONResponse(
+            status_code=422,
+            content=E2ErrorResponse(
+                error="invalid_state_request",
+                detail="The E2 state request failed database validation.",
+            ).model_dump(exclude_none=True),
+        )
+    if isinstance(exc, SupabaseTokenRejected):
+        return JSONResponse(
+            status_code=401,
+            content=E2ErrorResponse(
+                error="unauthorized",
+                detail="The authenticated database request was rejected.",
+            ).model_dump(exclude_none=True),
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return JSONResponse(
+        status_code=503,
+        content=E2ErrorResponse(
+            error="storage_unavailable",
+            detail="E2 project storage is unavailable.",
+        ).model_dump(exclude_none=True),
+    )
+
+
+def _e2_rate_identity(
+    request: Request,
+    app_settings: Settings,
+    user_id: UUID,
+) -> tuple[str, str]:
+    """Derive a peer fingerprint and backend-only proof for the SQL rate limiter."""
+    if app_settings.e2_ip_hash_secret is None or request.client is None:
+        raise SupabaseUnavailable("E2 rate-limit identity is not configured.")
+    secret = app_settings.e2_ip_hash_secret.get_secret_value().encode("utf-8")
+    peer_ip = request.client.host
+    fingerprint = hmac.new(
+        secret,
+        peer_ip.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    signature = hmac.new(
+        secret,
+        f"{user_id}:{fingerprint}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return fingerprint, signature
+
+
+@app.get(
+    "/api/v2/projects",
+    response_model=ProjectPage,
+    responses={401: {"model": E2ErrorResponse}},
+)
+async def list_e2_projects(
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=1_000_000),
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> ProjectPage | JSONResponse:
+    """List projects visible to the caller through Supabase RLS."""
+    try:
+        items, has_more = await repository.list_e2_projects_page(
+            user.access_token,
+            limit=limit,
+            offset=offset,
+        )
+    except (SupabaseUnavailable, SupabaseTokenRejected) as exc:
+        return _e2_error_response(exc)
+    return ProjectPage(
+        items=tuple(items),
+        next_offset=offset + limit if has_more else None,
+        limit=limit,
+    )
+
+
+@app.post(
+    "/api/v2/projects",
+    response_model=ProjectRecord,
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        401: {"model": E2ErrorResponse},
+        409: {"model": E2ErrorResponse},
+        422: {"model": E2ErrorResponse},
+    },
+)
+async def create_e2_project(
+    payload: E2ProjectCreateRequest,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> ProjectRecord | JSONResponse:
+    """Create a project; ownership is derived from the verified caller JWT."""
+    try:
+        return await repository.create_e2_project(user.access_token, payload)
+    except (E2IdempotencyConflict, SupabaseInvalidRequest) as exc:
+        return _e2_error_response(exc)
+    except (SupabaseUnavailable, SupabaseTokenRejected) as exc:
+        return _e2_error_response(exc)
+
+
+@app.get(
+    "/api/v2/projects/{project_id}",
+    response_model=ProjectRecord,
+    responses={
+        401: {"model": E2ErrorResponse},
+        404: {"model": E2ErrorResponse},
+        503: {"model": E2ErrorResponse},
+    },
+)
+async def get_e2_project(
+    project_id: UUID,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> ProjectRecord | JSONResponse:
+    """Return an owned project or the same not-found result used for hidden IDs."""
+    try:
+        project = await repository.get_project(user.access_token, project_id)
+    except (SupabaseUnavailable, SupabaseTokenRejected) as exc:
+        return _e2_error_response(exc)
+    if project is None:
+        return _e2_error_response(E2ResourceNotFound())
+    return project
+
+
+@app.get(
+    "/api/v2/projects/{project_id}/state",
+    response_model=ProjectStateView,
+    responses={401: {"model": E2ErrorResponse}, 404: {"model": E2ErrorResponse}},
+)
+async def get_e2_project_state(
+    project_id: UUID,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> ProjectStateView | JSONResponse:
+    """Read the single RLS-protected canonical state for a project."""
+    try:
+        state = await repository.get_e2_project_state(
+            user.access_token,
+            project_id,
+        )
+    except (E2ResourceNotFound, SupabaseUnavailable, SupabaseTokenRejected) as exc:
+        return _e2_error_response(exc)
+    if state is None:
+        return _e2_error_response(E2ResourceNotFound())
+    return state
+
+
+@app.get(
+    "/api/v2/projects/{project_id}/state/changes",
+    response_model=StateChangePage,
+    responses={401: {"model": E2ErrorResponse}, 404: {"model": E2ErrorResponse}},
+)
+async def list_e2_state_changes(
+    project_id: UUID,
+    after_version: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=100),
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> StateChangePage | JSONResponse:
+    """Page persisted state changes using an exclusive version cursor."""
+    try:
+        project = await repository.get_project(user.access_token, project_id)
+        if project is None:
+            return _e2_error_response(E2ResourceNotFound())
+        items, has_more = await repository.list_e2_state_changes(
+            user.access_token,
+            project_id,
+            after_version=after_version,
+            limit=limit,
+        )
+    except (SupabaseUnavailable, SupabaseTokenRejected) as exc:
+        return _e2_error_response(exc)
+    return StateChangePage(
+        items=tuple(items),
+        next_after_version=items[-1].to_version if has_more and items else None,
+        limit=limit,
+    )
+
+
+@app.post(
+    "/api/v2/projects/{project_id}/state/patches",
+    response_model=ProjectStateView,
+    responses={
+        401: {"model": E2ErrorResponse},
+        404: {"model": E2ErrorResponse},
+        409: {"model": E2ErrorResponse},
+        422: {"model": E2ErrorResponse},
+    },
+)
+async def apply_e2_project_state_patch(
+    project_id: UUID,
+    payload: StatePatchRequest,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> ProjectStateView | JSONResponse:
+    """Validate a user-authored state change, then commit it with database CAS."""
+    try:
+        current = await repository.get_e2_project_state(
+            user.access_token,
+            project_id,
+        )
+        if current is None:
+            return _e2_error_response(E2ResourceNotFound())
+        patch = StatePatch(
+            project_id=project_id,
+            base_state_version=payload.base_state_version,
+            task_id=payload.task_id,
+            idempotency_key=payload.idempotency_key,
+            operations=payload.operations,
+            evidence=payload.evidence,
+        )
+        try:
+            apply_state_patch(current, patch)
+        except StateVersionConflict:
+            return await repository.apply_e2_state_patch(
+                user.access_token,
+                patch,
+            )
+        return await repository.apply_e2_state_patch(user.access_token, patch)
+    except (
+        E2IdempotencyConflict,
+        E2ResourceNotFound,
+        E2StateVersionConflict,
+        StateOperationConflict,
+        ValidationError,
+        SupabaseInvalidRequest,
+        SupabaseTokenRejected,
+        SupabaseUnavailable,
+    ) as exc:
+        return _e2_error_response(exc)
+
+
+@app.get(
+    "/api/v2/projects/{project_id}/proposals",
+    response_model=ProposalPage,
+    responses={401: {"model": E2ErrorResponse}, 404: {"model": E2ErrorResponse}},
+)
+async def list_e2_project_proposals(
+    project_id: UUID,
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=1_000_000),
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> ProposalPage | JSONResponse:
+    """List proposals visible under the authenticated project-owner policy."""
+    try:
+        project = await repository.get_project(user.access_token, project_id)
+        if project is None:
+            return _e2_error_response(E2ResourceNotFound())
+        items, has_more = await repository.list_e2_project_proposals(
+            user.access_token,
+            project_id,
+            limit=limit,
+            offset=offset,
+        )
+    except (SupabaseUnavailable, SupabaseTokenRejected) as exc:
+        return _e2_error_response(exc)
+    return ProposalPage(
+        items=tuple(items),
+        next_offset=offset + limit if has_more else None,
+        limit=limit,
+    )
+
+
+@app.post(
+    "/api/v2/projects/{project_id}/proposals",
+    response_model=ProposalResource,
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        401: {"model": E2ErrorResponse},
+        404: {"model": E2ErrorResponse},
+        409: {"model": E2ErrorResponse},
+        422: {"model": E2ErrorResponse},
+    },
+)
+async def create_e2_project_proposal(
+    project_id: UUID,
+    payload: ProposalCreateRequest,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> ProposalResource | JSONResponse:
+    """Store an immutable user-authored proposal; it remains pending for review."""
+    try:
+        current = await repository.get_e2_project_state(
+            user.access_token,
+            project_id,
+        )
+        if current is None:
+            return _e2_error_response(E2ResourceNotFound())
+        proposal = StatePatchProposal(
+            proposal_id=payload.proposal_id,
+            project_id=project_id,
+            base_state_version=payload.base_state_version,
+            task_id=payload.task_id,
+            initiated_by=user.user_id,
+            author_type="user",
+            created_at=datetime.now(timezone.utc),
+            operations=payload.operations,
+            evidence=payload.evidence,
+        )
+        validation_patch = StatePatch(
+            project_id=project_id,
+            base_state_version=payload.base_state_version,
+            task_id=payload.task_id,
+            idempotency_key=payload.proposal_id,
+            operations=payload.operations,
+            evidence=payload.evidence,
+        )
+        try:
+            apply_state_patch(current, validation_patch)
+        except StateVersionConflict:
+            return await repository.create_e2_project_proposal(
+                user.access_token,
+                proposal,
+            )
+        return await repository.create_e2_project_proposal(
+            user.access_token,
+            proposal,
+        )
+    except (
+        E2ResourceNotFound,
+        E2StateVersionConflict,
+        StateOperationConflict,
+        ValidationError,
+        SupabaseInvalidRequest,
+        SupabaseTokenRejected,
+        SupabaseUnavailable,
+    ) as exc:
+        return _e2_error_response(exc)
+
+
+@app.post(
+    "/api/v2/projects/{project_id}/proposals/{proposal_id}/decision",
+    response_model=ProposalDecisionResponse,
+    responses={
+        401: {"model": E2ErrorResponse},
+        404: {"model": E2ErrorResponse},
+        409: {"model": E2ErrorResponse},
+        422: {"model": E2ErrorResponse},
+    },
+)
+async def decide_e2_project_proposal(
+    project_id: UUID,
+    proposal_id: UUID,
+    payload: ProposalDecisionRequest,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> ProposalDecisionResponse | JSONResponse:
+    """Approve or reject the exact proposal digest at its expected state version."""
+    try:
+        return await repository.decide_e2_project_proposal(
+            user.access_token,
+            project_id,
+            proposal_id,
+            payload,
+        )
+    except (
+        E2ProposalConflict,
+        E2ResourceNotFound,
+        E2StateVersionConflict,
+        SupabaseInvalidRequest,
+        SupabaseTokenRejected,
+        SupabaseUnavailable,
+    ) as exc:
+        return _e2_error_response(exc)
+
+
+@app.post(
+    "/api/v2/projects/{project_id}/conversations",
+    response_model=E2ConversationRecord,
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        401: {"model": E2ErrorResponse},
+        404: {"model": E2ErrorResponse},
+        409: {"model": E2ErrorResponse},
+        422: {"model": E2ErrorResponse},
+        503: {"model": E2ErrorResponse},
+    },
+)
+async def create_e2_conversation(
+    project_id: UUID,
+    payload: E2ConversationCreateRequest,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> E2ConversationRecord | JSONResponse:
+    """Create an owner-scoped E2 conversation with retry-safe request identity."""
+    try:
+        if await repository.get_project(user.access_token, project_id) is None:
+            return _e2_error_response(E2ResourceNotFound())
+        record, _ = await repository.create_e2_conversation(
+            user.access_token,
+            project_id,
+            payload.client_request_id,
+            payload.title,
+        )
+        return record
+    except (
+        E2IdempotencyConflict,
+        E2ResourceNotFound,
+        E2InteractionInvalidRequest,
+        SupabaseTokenRejected,
+        SupabaseUnavailable,
+    ) as exc:
+        return _e2_error_response(exc)
+
+
+@app.get(
+    "/api/v2/projects/{project_id}/conversations",
+    response_model=E2ConversationPage,
+    responses={401: {"model": E2ErrorResponse}, 404: {"model": E2ErrorResponse}},
+)
+async def list_e2_conversations(
+    project_id: UUID,
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=1_000_000),
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> E2ConversationPage | JSONResponse:
+    """List persistent conversations for an owned project."""
+    try:
+        if await repository.get_project(user.access_token, project_id) is None:
+            return _e2_error_response(E2ResourceNotFound())
+        items, has_more = await repository.list_e2_conversations(
+            user.access_token,
+            project_id,
+            limit=limit,
+            offset=offset,
+        )
+    except (SupabaseTokenRejected, SupabaseUnavailable) as exc:
+        return _e2_error_response(exc)
+    return E2ConversationPage(
+        items=tuple(items),
+        next_offset=offset + limit if has_more else None,
+        limit=limit,
+    )
+
+
+@app.get(
+    "/api/v2/projects/{project_id}/conversations/{conversation_id}/messages",
+    response_model=E2MessagePage,
+    responses={401: {"model": E2ErrorResponse}, 404: {"model": E2ErrorResponse}},
+)
+async def list_e2_messages(
+    project_id: UUID,
+    conversation_id: UUID,
+    limit: int = Query(default=50, ge=1, le=100),
+    before_position: int | None = Query(default=None, ge=1),
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> E2MessagePage | JSONResponse:
+    """Page persistent conversation history from newest to oldest cursor."""
+    try:
+        if await repository.get_project(user.access_token, project_id) is None:
+            return _e2_error_response(E2ResourceNotFound())
+        conversation = await repository.get_e2_conversation(
+            user.access_token,
+            project_id,
+            conversation_id,
+        )
+        if conversation is None:
+            return _e2_error_response(E2ResourceNotFound())
+        items, has_more = await repository.list_e2_messages(
+            user.access_token,
+            project_id,
+            conversation_id,
+            limit=limit,
+            before_position=before_position,
+        )
+    except (SupabaseTokenRejected, SupabaseUnavailable) as exc:
+        return _e2_error_response(exc)
+    return E2MessagePage(
+        items=tuple(items),
+        next_before_position=items[0].position if has_more and items else None,
+        limit=limit,
+    )
+
+
+@app.post(
+    "/api/v2/projects/{project_id}/conversations/{conversation_id}/messages",
+    response_model=E2MessageSubmissionResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={
+        401: {"model": E2ErrorResponse},
+        404: {"model": E2ErrorResponse},
+        409: {"model": E2ErrorResponse},
+        429: {"model": E2ErrorResponse},
+        503: {"model": E2ErrorResponse},
+    },
+)
+async def submit_e2_message(
+    project_id: UUID,
+    conversation_id: UUID,
+    payload: E2MessageSubmitRequest,
+    request: Request,
+    user: VerifiedUser = Depends(get_verified_user),
+    app_settings: Settings = Depends(get_settings),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> E2MessageSubmissionResponse | JSONResponse:
+    """Persist a user message and queued AI task atomically; no provider call occurs here."""
+    try:
+        fingerprint, signature = _e2_rate_identity(
+            request, app_settings, user.user_id
+        )
+        message, task, duplicate = await repository.submit_e2_message(
+            user.access_token,
+            project_id,
+            conversation_id,
+            payload.client_request_id,
+            payload.content,
+            payload.expected_state_version,
+            payload.action,
+            fingerprint,
+            signature,
+        )
+        return E2MessageSubmissionResponse(
+            user_message=message,
+            task=task,
+            duplicate=duplicate,
+        )
+    except (
+        E2IdempotencyConflict,
+        E2RateLimited,
+        E2ResourceNotFound,
+        E2InteractionInvalidRequest,
+        SupabaseTokenRejected,
+        SupabaseUnavailable,
+    ) as exc:
+        return _e2_error_response(exc)
+
+
+@app.post(
+    "/api/v2/projects/{project_id}/tasks",
+    response_model=E2TaskSubmissionResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={
+        401: {"model": E2ErrorResponse},
+        404: {"model": E2ErrorResponse},
+        409: {"model": E2ErrorResponse},
+        429: {"model": E2ErrorResponse},
+        503: {"model": E2ErrorResponse},
+    },
+)
+async def submit_e2_task(
+    project_id: UUID,
+    payload: E2TaskSubmitRequest,
+    request: Request,
+    user: VerifiedUser = Depends(get_verified_user),
+    app_settings: Settings = Depends(get_settings),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> E2TaskSubmissionResponse | JSONResponse:
+    """Persist an idempotent task and its first event without running a provider."""
+    try:
+        fingerprint, signature = _e2_rate_identity(
+            request, app_settings, user.user_id
+        )
+        task, duplicate = await repository.submit_e2_task(
+            user.access_token,
+            project_id,
+            conversation_id=payload.conversation_id,
+            task_type=payload.task_type,
+            idempotency_key=payload.idempotency_key,
+            expected_state_version=payload.expected_state_version,
+            input_payload=payload.input_payload,
+            ip_fingerprint=fingerprint,
+            request_signature=signature,
+        )
+        return E2TaskSubmissionResponse(task=task, duplicate=duplicate)
+    except (
+        E2IdempotencyConflict,
+        E2RateLimited,
+        E2ResourceNotFound,
+        E2InteractionInvalidRequest,
+        SupabaseTokenRejected,
+        SupabaseUnavailable,
+    ) as exc:
+        return _e2_error_response(exc)
+
+
+@app.get(
+    "/api/v2/projects/{project_id}/tasks",
+    response_model=E2TaskPage,
+    responses={401: {"model": E2ErrorResponse}, 404: {"model": E2ErrorResponse}},
+)
+async def list_e2_tasks(
+    project_id: UUID,
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=1_000_000),
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> E2TaskPage | JSONResponse:
+    """Page durable tasks for an owned project."""
+    try:
+        if await repository.get_project(user.access_token, project_id) is None:
+            return _e2_error_response(E2ResourceNotFound())
+        items, has_more = await repository.list_e2_tasks(
+            user.access_token,
+            project_id,
+            limit=limit,
+            offset=offset,
+        )
+    except (SupabaseTokenRejected, SupabaseUnavailable) as exc:
+        return _e2_error_response(exc)
+    return E2TaskPage(
+        items=tuple(items),
+        next_offset=offset + limit if has_more else None,
+        limit=limit,
+    )
+
+
+@app.get(
+    "/api/v2/tasks/{task_id}",
+    response_model=E2TaskRecord,
+    responses={401: {"model": E2ErrorResponse}, 404: {"model": E2ErrorResponse}},
+)
+async def get_e2_task(
+    task_id: UUID,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> E2TaskRecord | JSONResponse:
+    """Read task status through caller-JWT RLS."""
+    try:
+        task = await repository.get_e2_task(user.access_token, task_id)
+    except (SupabaseTokenRejected, SupabaseUnavailable) as exc:
+        return _e2_error_response(exc)
+    if task is None:
+        return _e2_error_response(E2ResourceNotFound())
+    return task
+
+
+@app.post(
+    "/api/v2/tasks/{task_id}/cancel",
+    response_model=E2TaskRecord,
+    responses={401: {"model": E2ErrorResponse}, 404: {"model": E2ErrorResponse}, 409: {"model": E2ErrorResponse}},
+)
+async def cancel_e2_task(
+    task_id: UUID,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> E2TaskRecord | JSONResponse:
+    """Cancel a queued task or request cancellation of a leased task."""
+    try:
+        return await repository.cancel_e2_task(user.access_token, task_id)
+    except (
+        E2ResourceNotFound,
+        E2TaskConflict,
+        E2InteractionInvalidRequest,
+        SupabaseTokenRejected,
+        SupabaseUnavailable,
+    ) as exc:
+        return _e2_error_response(exc)
+
+
+@app.get(
+    "/api/v2/tasks/{task_id}/events",
+    response_model=E2TaskEventPage,
+    responses={401: {"model": E2ErrorResponse}, 404: {"model": E2ErrorResponse}},
+)
+async def list_e2_task_events(
+    task_id: UUID,
+    after_event_id: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=100),
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> E2TaskEventPage | JSONResponse:
+    """Replay task events after an exclusive task-local event cursor."""
+    try:
+        if await repository.get_e2_task(user.access_token, task_id) is None:
+            return _e2_error_response(E2ResourceNotFound())
+        items, has_more = await repository.list_e2_task_events(
+            user.access_token,
+            task_id,
+            after_event_id=after_event_id,
+            limit=limit,
+        )
+    except (SupabaseTokenRejected, SupabaseUnavailable) as exc:
+        return _e2_error_response(exc)
+    return E2TaskEventPage(
+        items=tuple(items),
+        next_after_event_id=items[-1].event_id if has_more and items else None,
+        limit=limit,
+    )
+
+
+@app.get(
+    "/api/v2/tasks/{task_id}/events/stream",
+    response_model=None,
+    responses={401: {"model": E2ErrorResponse}, 404: {"model": E2ErrorResponse}},
+)
+async def stream_e2_task_events(
+    task_id: UUID,
+    request: Request,
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> StreamingResponse | JSONResponse:
+    """Stream durable task events; reconnect with Last-Event-ID for replay."""
+    try:
+        if await repository.get_e2_task(user.access_token, task_id) is None:
+            return _e2_error_response(E2ResourceNotFound())
+        cursor = int(last_event_id) if last_event_id else 0
+        if cursor < 0:
+            raise ValueError
+    except ValueError:
+        return JSONResponse(
+            status_code=400,
+            content=E2ErrorResponse(
+                error="invalid_event_cursor",
+                detail="Last-Event-ID must be a non-negative integer.",
+            ).model_dump(exclude_none=True),
+        )
+    except (SupabaseTokenRejected, SupabaseUnavailable) as exc:
+        return _e2_error_response(exc)
+
+    async def event_stream() -> AsyncIterator[str]:
+        nonlocal cursor
+        while not await request.is_disconnected():
+            try:
+                events, _ = await repository.list_e2_task_events(
+                    user.access_token,
+                    task_id,
+                    after_event_id=cursor,
+                    limit=100,
+                )
+            except (SupabaseTokenRejected, SupabaseUnavailable):
+                yield 'event: error\ndata: {"error":"storage_unavailable"}\n\n'
+                return
+            if not events:
+                yield ": keep-alive\n\n"
+                await asyncio.sleep(1)
+                continue
+            for event in events:
+                cursor = event.event_id
+                yield (
+                    f"id: {event.event_id}\n"
+                    f"event: {event.event_type}\n"
+                    f"data: {json.dumps(event.model_dump(mode='json'), separators=(',', ':'))}\n\n"
+                )
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get(
+    "/api/v2/usage",
+    response_model=E2UsageStatus,
+    responses={401: {"model": E2ErrorResponse}},
+)
+async def get_e2_usage(
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> E2UsageStatus | JSONResponse:
+    """Expose the locked zero budgets and paid-provider block explicitly."""
+    try:
+        return await repository.get_e2_usage_status(user.access_token)
+    except (SupabaseTokenRejected, SupabaseUnavailable) as exc:
+        return _e2_error_response(exc)
+
+
+@app.post(
+    "/api/v2/memory",
+    response_model=E2MemoryRecord,
+    status_code=status.HTTP_201_CREATED,
+    responses={401: {"model": E2ErrorResponse}, 404: {"model": E2ErrorResponse}},
+)
+async def create_e2_memory(
+    payload: E2MemoryCreateRequest,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> E2MemoryRecord | JSONResponse:
+    """Persist explicit user assertions as memory; no AI inference is accepted."""
+    try:
+        return await repository.create_e2_memory(
+            user.access_token,
+            client_request_id=payload.client_request_id,
+            scope=payload.scope,
+            project_id=payload.project_id,
+            conversation_id=payload.conversation_id,
+            memory_type=payload.memory_type,
+            content=payload.content,
+            source_id=payload.source_id,
+        )
+    except (
+        E2ResourceNotFound,
+        E2InteractionInvalidRequest,
+        SupabaseTokenRejected,
+        SupabaseUnavailable,
+    ) as exc:
+        return _e2_error_response(exc)
+
+
+@app.get(
+    "/api/v2/memory",
+    response_model=E2MemoryPage,
+    responses={401: {"model": E2ErrorResponse}, 404: {"model": E2ErrorResponse}},
+)
+async def list_e2_memory(
+    scope: str = Query(pattern="^(user|project|conversation)$"),
+    query: str = Query(min_length=1, max_length=2000),
+    project_id: UUID | None = None,
+    conversation_id: UUID | None = None,
+    limit: int = Query(default=20, ge=1, le=100),
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> E2MemoryPage | JSONResponse:
+    """Select active memory by explicit scope and owned resource identifiers."""
+    if (scope == "user" and (project_id is not None or conversation_id is not None)) or (
+        scope == "project" and (project_id is None or conversation_id is not None)
+    ) or (scope == "conversation" and (project_id is None or conversation_id is None)):
+        return _e2_error_response(E2InteractionInvalidRequest("Invalid memory scope."))
+    try:
+        items = await repository.retrieve_e2_memory(
+            user.access_token,
+            scope=scope,
+            project_id=project_id,
+            conversation_id=conversation_id,
+            query=query,
+            limit=limit,
+        )
+    except (SupabaseTokenRejected, SupabaseUnavailable) as exc:
+        return _e2_error_response(exc)
+    return E2MemoryPage(items=tuple(items), limit=limit)
+
+
+@app.post(
+    "/api/v2/projects/{project_id}/research",
+    response_model=E2ResearchRecord,
+    status_code=status.HTTP_201_CREATED,
+    responses={401: {"model": E2ErrorResponse}, 404: {"model": E2ErrorResponse}},
+)
+async def create_e2_research_source(
+    project_id: UUID,
+    payload: E2ResearchCreateRequest,
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> E2ResearchRecord | JSONResponse:
+    """Record a user-supplied source as unverified evidence, never verified research."""
+    try:
+        return await repository.create_e2_research_record(
+            user.access_token,
+            project_id,
+            client_request_id=payload.client_request_id,
+            source_url=payload.source_url,
+            title=payload.title,
+            excerpt=payload.excerpt,
+            content_hash=payload.content_hash,
+            evidence_locator=payload.evidence_locator,
+        )
+    except (
+        E2ResourceNotFound,
+        E2InteractionInvalidRequest,
+        SupabaseTokenRejected,
+        SupabaseUnavailable,
+    ) as exc:
+        return _e2_error_response(exc)
+
+
+@app.get(
+    "/api/v2/projects/{project_id}/research",
+    response_model=E2ResearchPage,
+    responses={401: {"model": E2ErrorResponse}, 404: {"model": E2ErrorResponse}},
+)
+async def list_e2_research_sources(
+    project_id: UUID,
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=1_000_000),
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> E2ResearchPage | JSONResponse:
+    """Page user-supplied, explicitly unverified research source records."""
+    try:
+        if await repository.get_project(user.access_token, project_id) is None:
+            return _e2_error_response(E2ResourceNotFound())
+        items, has_more = await repository.list_e2_research_records(
+            user.access_token,
+            project_id,
+            limit=limit,
+            offset=offset,
+        )
+    except (SupabaseTokenRejected, SupabaseUnavailable) as exc:
+        return _e2_error_response(exc)
+    return E2ResearchPage(
+        items=tuple(items),
+        next_offset=offset + limit if has_more else None,
+        limit=limit,
+    )
+
+
+@app.post(
+    "/api/v2/projects/{project_id}/documents",
+    response_model=E2DocumentUploadResponse,
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        401: {"model": E2ErrorResponse},
+        404: {"model": E2ErrorResponse},
+        422: {"model": E2ErrorResponse},
+        503: {"model": E2ErrorResponse},
+    },
+)
+async def create_e2_document_upload(
+    project_id: UUID,
+    payload: E2DocumentUploadRequest,
+    user: VerifiedUser = Depends(get_verified_user),
+    app_settings: Settings = Depends(get_settings),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> E2DocumentUploadResponse | JSONResponse:
+    """Create private upload metadata and a short-lived signed upload capability."""
+    extensions = {
+        "pdf": ("pdf", {"application/pdf"}),
+        "docx": (
+            "docx",
+            {"application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+        ),
+        "txt": ("txt", {"text/plain"}),
+        "md": ("markdown", {"text/markdown", "text/plain"}),
+        "markdown": ("markdown", {"text/markdown", "text/plain"}),
+        "csv": ("csv", {"text/csv", "application/csv"}),
+        "xlsx": (
+            "xlsx",
+            {"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+        ),
+    }
+    if (
+        "/" in payload.filename
+        or "\\" in payload.filename
+        or any(ord(char) < 32 for char in payload.filename)
+        or payload.byte_size > app_settings.e2_document_max_bytes
+    ):
+        return _e2_error_response(
+            E2InteractionInvalidRequest("Invalid document name or size.")
+        )
+    extension = payload.filename.rsplit(".", 1)[-1].casefold()
+    format_entry = extensions.get(extension)
+    if format_entry is None or payload.media_type.casefold() not in format_entry[1]:
+        return _e2_error_response(
+            E2InteractionInvalidRequest("Document format and media type do not match.")
+        )
+    try:
+        if await repository.get_project(user.access_token, project_id) is None:
+            return _e2_error_response(E2ResourceNotFound())
+        document, upload_url, upload_token, duplicate = await repository.create_e2_document(
+            user.access_token,
+            project_id,
+            client_request_id=payload.client_request_id,
+            filename=payload.filename,
+            media_type=payload.media_type.casefold(),
+            document_format=format_entry[0],
+            byte_size=payload.byte_size,
+            content_hash=payload.content_hash.casefold(),
+        )
+        return E2DocumentUploadResponse(
+            document=document,
+            upload_url=upload_url,
+            upload_token=upload_token,
+            duplicate=duplicate,
+        )
+    except (
+        E2IdempotencyConflict,
+        E2ResourceNotFound,
+        E2InteractionInvalidRequest,
+        SupabaseTokenRejected,
+        SupabaseUnavailable,
+    ) as exc:
+        return _e2_error_response(exc)
+
+
+@app.get(
+    "/api/v2/projects/{project_id}/documents",
+    response_model=E2DocumentPage,
+    responses={401: {"model": E2ErrorResponse}, 404: {"model": E2ErrorResponse}},
+)
+async def list_e2_documents(
+    project_id: UUID,
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=1_000_000),
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> E2DocumentPage | JSONResponse:
+    """List uploaded document metadata without exposing object contents."""
+    try:
+        if await repository.get_project(user.access_token, project_id) is None:
+            return _e2_error_response(E2ResourceNotFound())
+        items, has_more = await repository.list_e2_documents(
+            user.access_token,
+            project_id,
+            limit=limit,
+            offset=offset,
+        )
+    except (SupabaseTokenRejected, SupabaseUnavailable) as exc:
+        return _e2_error_response(exc)
+    return E2DocumentPage(
+        items=tuple(items),
+        next_offset=offset + limit if has_more else None,
+        limit=limit,
+    )
+
+
+@app.post(
+    "/api/v2/documents/{document_id}/complete",
+    response_model=E2DocumentCompletionResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={
+        401: {"model": E2ErrorResponse},
+        404: {"model": E2ErrorResponse},
+        422: {"model": E2ErrorResponse},
+        503: {"model": E2ErrorResponse},
+    },
+)
+async def complete_e2_document_upload(
+    document_id: UUID,
+    user: VerifiedUser = Depends(get_verified_user),
+    app_settings: Settings = Depends(get_settings),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> E2DocumentCompletionResponse | JSONResponse:
+    """Verify uploaded bytes and enqueue durable document extraction."""
+    try:
+        document = await repository.get_e2_document(user.access_token, document_id)
+        if document is None:
+            return _e2_error_response(E2ResourceNotFound())
+        result = await repository.complete_e2_document_upload(
+            user.access_token,
+            document,
+            max_bytes=app_settings.e2_document_max_bytes,
+        )
+        return E2DocumentCompletionResponse.model_validate(result)
+    except (
+        E2ResourceNotFound,
+        E2InteractionInvalidRequest,
+        SupabaseTokenRejected,
+        SupabaseUnavailable,
+    ) as exc:
+        return _e2_error_response(exc)
+
+
+@app.get(
+    "/api/v2/projects/{project_id}/documents/{document_id}/blocks",
+    response_model=E2DocumentBlockPage,
+    responses={401: {"model": E2ErrorResponse}, 404: {"model": E2ErrorResponse}},
+)
+async def retrieve_e2_document_blocks(
+    project_id: UUID,
+    document_id: UUID,
+    query: str = Query(min_length=1, max_length=2000),
+    after_order: int = Query(default=-1, ge=-1),
+    limit: int = Query(default=50, ge=1, le=100),
+    user: VerifiedUser = Depends(get_verified_user),
+    repository: SupabaseRepository = Depends(get_supabase_repository),
+) -> E2DocumentBlockPage | JSONResponse:
+    """Search ready extracted blocks with persisted format-specific evidence locators."""
+    try:
+        if await repository.get_project(user.access_token, project_id) is None:
+            return _e2_error_response(E2ResourceNotFound())
+        document = await repository.get_e2_document(user.access_token, document_id)
+        if document is None or document.project_id != project_id:
+            return _e2_error_response(E2ResourceNotFound())
+        if document.extraction_status != "ready":
+            return JSONResponse(
+                status_code=409,
+                content=E2ErrorResponse(
+                    error="document_not_ready",
+                    detail="Document extraction is not complete.",
+                ).model_dump(exclude_none=True),
+            )
+        items, has_more = await repository.retrieve_e2_document_blocks(
+            user.access_token,
+            project_id=project_id,
+            document_id=document_id,
+            query=query,
+            after_order=after_order,
+            limit=limit,
+        )
+    except (SupabaseTokenRejected, SupabaseUnavailable) as exc:
+        return _e2_error_response(exc)
+    return E2DocumentBlockPage(
+        items=tuple(items),
+        next_after_order=items[-1].block_order if has_more and items else None,
+        limit=limit,
+    )

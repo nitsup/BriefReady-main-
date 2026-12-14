@@ -95,6 +95,10 @@ All settings are optional process environment variables:
 | `SUPABASE_URL` | unset | HTTPS URL of the Supabase project; required for authenticated requests. |
 | `SUPABASE_ANON_KEY` | unset | Public anon/publishable key sent as the Supabase `apikey` header; never use a service-role key here. |
 | `SUPABASE_JWT_AUDIENCE` | `authenticated` | Expected audience for Supabase access tokens. The current verifier accepts ES256 tokens using the project JWKS. |
+| `E2_IP_HASH_SECRET` | unset | Shared HMAC key for E2 per-IP request identity. Set the same value in the trusted database setting `app.e2_rate_limit_hmac_key`; task submission fails closed unless both sides are configured. |
+| `E2_WORKER_DATABASE_URL` | unset | Direct or session-mode connection for a restricted E2 worker login. Never use a service-role or superuser connection. The manual NOLOGIN capability-role template is `supabase/provisioning/e2_worker_role.sql`; it does not provision login credentials and has not been applied. |
+| `E2_DOCUMENT_BUCKET` | `briefready-e2-documents` | Fixed private Supabase Storage bucket created and policy-bound by the additive E2 migration. |
+| `E2_DOCUMENT_MAX_BYTES` | `10485760` | Maximum upload size (10 MiB); the E2 migration enforces the same upper bound. |
 
 With no `DATABASE_URL`, feedback uses an in-memory repository (suitable for tests and development only). Set `DATABASE_URL` to Render PostgreSQL for durable production feedback. The feedback table is created idempotently on first database use. `/health` reports this feedback store separately from Supabase project/conversation storage. `/ready` reports only Supabase PostgREST storage reachability; it neither checks feedback storage nor establishes that migrations, tables, RPCs, RLS policies, Auth/JWKS, or AI services are ready.
 
@@ -112,11 +116,14 @@ For authenticated project storage, configure `SUPABASE_URL`, `SUPABASE_ANON_KEY`
 
 The intelligence-engine schema is an additive migration at
 `supabase/migrations/20261209001228_add_intelligence_engine.sql`. Apply the
-existing migrations in this order:
+existing migrations and the E2 state migration in this order:
 
 1. `20261208094216_create_projects_and_analysis_runs.sql`
 2. `20261208205605_create_project_conversations.sql`
 3. `20261209001228_add_intelligence_engine.sql`
+4. `20261209145500_ai_controlled_project_updates.sql`
+5. `20261214010000_e2_canonical_state_and_proposals.sql`
+6. `20261214020000_e2_interactions_tasks_usage_resources.sql`
 
 Verify the full sequence in an isolated Supabase project and review its RLS
 policies before any rollout. Do not apply it from the application or against
@@ -132,9 +139,35 @@ PostgreSQL database. Plans are generated against a specific conversation version
 subsequent discovery changes can produce a new revision without overwriting the
 prior plan. Provider usage metadata is stored when returned by the provider.
 
-The E2 `app.intelligence` package currently provides an isolated provider
-contract and deterministic mock for focused tests. Existing routes do not use
-this gateway; the mock response is explicitly marked and is not model output.
+The E2 `app.intelligence` package provides a provider-neutral generation
+contract, deterministic mock, immutable versioned model-registry and routing
+contracts, and typed contracts for project state/proposals, tasks, usage,
+documents, and scoped memory. The router filters by reviewed status, measured
+quality, privacy, capabilities, context, latency, provider availability, and
+verified pricing. Paid-provider routing is disabled by default; unknown
+provider cost is never treated as zero. Its pure state engine applies typed
+patches and binds proposal decisions to the reviewed digest and base version;
+the E2 routes validate ownership while the E2 database RPCs provide atomic
+persistence when the migration is applied.
+
+The E2 API exposes owner-scoped project/state/proposal operations plus
+persistent conversation/message submission, durable task/event retrieval,
+zero-budget usage status, scoped user-assertion memory, explicitly unverified
+research-source records, and private-document upload/retrieval contracts under
+`/api/v2`. The additive SQL migrations have **not** been applied or verified
+against PostgreSQL. Read `../../../docs/E2_14_API.md` and
+`../../../supabase/E2_14_MIGRATION_NOTES.md` for implemented contracts and
+external dependencies.
+
+The document extractor supports PDF, DOCX, TXT, Markdown, CSV, and XLSX with
+bounded parsing, format-specific locators, and an untrusted-evidence label.
+OCR is not implemented. Document-processing tasks currently fail honestly
+because no verified worker/storage identity is configured. AI tasks are durably
+queued, but no provider is invoked: the approved budgets remain $0 and the
+worker cannot run until a restricted identity and grants are separately
+verified. The E2 task RPC also fails closed until `E2_IP_HASH_SECRET` and the
+matching trusted database setting are configured. None of these contracts or
+RLS policies have been verified against the development database.
 
 ## Round 2 architecture notes
 

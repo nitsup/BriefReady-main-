@@ -46,6 +46,8 @@ def test_feedback_repository_factory_selects_database_mode(monkeypatch):
 
 
 def test_health_reports_memory_feedback_and_mock_capabilities(client, monkeypatch):
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_ANON_KEY", raising=False)
     monkeypatch.setattr(
         "app.main.settings",
         Settings(ai_provider="mock"),
@@ -70,6 +72,20 @@ def test_health_reports_memory_feedback_and_mock_capabilities(client, monkeypatc
     assert body["ai_provider"]["conversations_supported"] is False
     assert body["ai_provider"]["plans_supported"] is False
     assert body["ai_provider"]["availability"] == "not_checked"
+
+
+def test_e2_openapi_declares_route_error_responses(client):
+    schema = client.get("/openapi.json").json()
+
+    conversation_errors = schema["paths"][
+        "/api/v2/projects/{project_id}/conversations"
+    ]["post"]["responses"]
+    assert {"401", "404", "409", "422", "503"} <= conversation_errors.keys()
+
+    document_completion_errors = schema["paths"][
+        "/api/v2/documents/{document_id}/complete"
+    ]["post"]["responses"]
+    assert {"401", "404", "422", "503"} <= document_completion_errors.keys()
 
 
 def test_health_process_remains_healthy_when_feedback_database_is_unavailable(
@@ -153,6 +169,8 @@ def test_health_reports_adaption_configuration_without_calling_provider(
 
 
 def test_readiness_reports_missing_supabase_configuration(client, monkeypatch):
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_ANON_KEY", raising=False)
     monkeypatch.setattr("app.main.settings", Settings(ai_provider="mock"))
 
     response = client.get("/ready")
